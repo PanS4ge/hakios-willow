@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.redwood.varstore</string>
+	<!-- with var_store=1 among the kernel's arguments: stays for the run and writes /private/var into
+	     the flash when the kernel says the run is ending (src/var_store.c, watch); without, it ends at
+	     once. An argument after "watch" is seconds between saves of its own accord as well; there is
+	     none by default, because each one costs seconds of the run and a hundred-odd megabytes. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/var_store</string>
+		<string>watch</string>
+		<!-- willow: a save of its own every 10 minutes (lsd's database, made once in ~13 minutes, still gets in).
+		     It was 3, but every save rewrites most of the archive (~370 MB into the eMMC: a change moves
+		     every byte after it), which cost battery and stutter; power off and restart from iOS save at
+		     once anyway (reboot_kernel, SIGTERM), so 10 minutes is lost only to a dead battery or a panic. -->
+		<string>600</string>
+	</array>
+	<!-- at shutdown it saves /private/var on SIGTERM before it goes (src/var_store.c, watch): give it the time -->
+	<key>ExitTimeOut</key>
+	<integer>90</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

@@ -1,0 +1,4 @@
+# Experiment: hand process 1 over to the real iOS launchd.
+# MobileGestalt's cached screen scale set to this boot's (boot-arg fbscale=2 or 3), see src/willow_scale.c
+/redwood/bin/willow_scale
+exec /sbin/launchd.ios

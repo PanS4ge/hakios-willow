@@ -1,3 +1,7 @@
+# hakios-willow, the `willow` branch: the willow port in one checkout -- the kernel side and the
+# userland side of HackiOS together (tools/willow-publish.sh makes it). A whitelist, as upstream's:
+# iOS's files, the phone's firmware, downloads and build output land in this tree too, and none of
+# them belongs in the repository.
 # A whitelist: the working tree also holds gigabytes of downloads, build output, logs, third-party
 # clones, files of iOS and the hackios-xnu-userland checkout (common/setup.sh), none of which belongs
 # in this repository. Nothing is tracked unless it is named here.
@@ -5,6 +9,7 @@
 !/.gitignore
 !/README.md
 !/LICENSE
+!/LICENSE-userland
 !/common/
 !/docs/
 !/xl
@@ -22,25 +27,17 @@
 !/prebuilt/
 !/wifi/
 !/willow/
+!/userland/
+!/ios165/
+!/build_root_apfs.py
+!/assemble_system.py
+!/build_flash_system.py
 
 __pycache__/
 *~
 *.orig
 *.rej
 
-# hackios-xnu-userland's files share this working tree (common/setup.sh)
-/docs/air.md
-/docs/air-report.md
-/prebuilt/userland/
-/tools/apfs/
-/tools/air/
-/tools/mesa/
-/tools/metal/
-/tools/mk-mesa.sh
-/tools/mk-jb.sh
-/tools/jb-preinstall.py
-/tools/font_trim.py
-/tools/metallib.py
 
 /xnuloader/*
 !/xnuloader/build.sh
@@ -93,3 +90,17 @@ __pycache__/
 !/xnu-deps/build/lzbitmap/libzbitmap.c
 !/xnu-deps/build/lzbitmap/libzbitmap.h
 /tools/android/f2fs-resize
+
+/userland/*
+!/userland/build.sh
+!/userland/build_static.sh
+!/userland/*.py
+!/userland/rc.*
+!/userland/com.redwood.*.plist
+!/userland/src/
+!/userland/libmini/
+!/userland/var/
+
+/ios165/*
+!/ios165/fetch.sh
+!/ios165/*.py
