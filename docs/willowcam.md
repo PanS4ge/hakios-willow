@@ -1,4 +1,4 @@
-# WillowCam: aparat na willow (start 11.12, dokończenie w środę)
+# WillowCam: aparat na willow
 
 Cel i kolejność kroków: `PLAN-willow-reszta.md`, punkt 8, akapit „Kamera – projekt”. W skrócie:
 jądro → surowe klatki → `willowcamd` → aplikacja WillowCam (TrollStore) → przekierowanie
