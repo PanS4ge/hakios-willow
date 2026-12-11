@@ -35,9 +35,12 @@ __pycache__/
 !/tools/jb-preinstall.py
 !/tools/font_trim.py
 !/tools/metallib.py
+# willow: what userland/build_static.sh needs
+!/tools/macho_static.py
 
 /userland/*
 !/userland/build.sh
+!/userland/build_static.sh
 !/userland/*.py
 !/userland/rc.*
 !/userland/com.redwood.*.plist
