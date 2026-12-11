@@ -53,6 +53,15 @@ Kod Linuksa jest na GPL, więc piszemy własny kod według opisu rejestrów, bez
 - `cci_i2c`: GPIO 37–40 funkcja 1;
 - reset, VANA, VDIG, VAF i custom to zwykłe wyjścia GPIO (funkcja 0).
 
+## Krok 0: pierwszy odczyt (11.12)  ← ZROBIONE
+
+`sysctl -w kern.redwood.willow_cam_look=1` (jądro, `redwood_battery.c`): tylko odczyt rejestrów GCC,
+bez dotykania samego bloku kamer (przy wyłączonych zegarach jego odczyt mógłby zawiesić magistralę).
+Wynik: GDSC camss_top = 0x00222001 (SW_COLLAPSE, wyłączony), wszystkie gałęzie (camss_top_ahb,
+cci_ahb, camss_cci, mclk0–3, csiphy0, csid0) = 0x80000000 (CLK_OFF), RCG CCI i MCLK0/1 wyłączone
+(ROOT_OFF), konfiguracje 0x00100000. Czyli: offsety z gcc-sm6125.c pasują (wartości są typowe dla
+resetu, nie 0 i nie śmieci), a UEFI niczego w kamerach nie włączył. Krok 1 zaczyna od zera.
+
 ## Krok 1: przepis
 
 1. L12 na 1,8 V przez RPM (`redwood_rpm_ldo("camera VIO", 12, 1800000)`), potem GPIO 131 = 1

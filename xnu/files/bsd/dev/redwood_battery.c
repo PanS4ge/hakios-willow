@@ -1100,3 +1100,105 @@ willow_extras_start(void)
 		thread_deallocate(thread);
 	}
 }
+
+/* ---- willow: for the cores' speed (redwood_osm.c, cpu_thread): the screen switched off, a charger in ---- */
+
+int willow_display_is_dark(void);
+int willow_on_charger(void);
+
+int
+willow_display_is_dark(void)
+{
+	return display_dark ? 1 : 0;
+}
+
+int
+willow_on_charger(void)
+{
+	return battery_charger_present;
+}
+
+/*
+ * willow: WillowCam, step 1, its first look (docs/willowcam.md): how the cameras' power domain and
+ * clocks are before anything is touched -- read only, in GCC, which is always on (nothing of the
+ * camera block itself is read: with its clocks off that could stop the bus).
+ * sysctl kern.redwood.willow_cam_look=1: the lines in the kernel's log; read: how often it looked.
+ */
+#define WILLOW_GCC              0x1400000UL
+#define WILLOW_GCC_SIZE         0x60000UL
+
+static int willow_cam_looks;
+
+static void
+willow_cam_look(void)
+{
+	static const struct { const char *name; uint32_t offset; char kind; } regs[] = {
+		/* kind: g a GDSC (bit 31 on), b a branch (bit 31 off, bit 0 enabled), r an RCG's command (bit 31 off), c its config */
+		{ "camss_top GDSC", 0x5607c, 'g' },
+		{ "camss_top_ahb", 0x560a0, 'b' },
+		{ "cci_ahb", 0x52020, 'b' },
+		{ "camss_cci", 0x5201c, 'b' },
+		{ "cci RCG", 0x52004, 'r' },
+		{ "cci RCG config", 0x52008, 'c' },
+		{ "mclk0", 0x51018, 'b' },
+		{ "mclk1", 0x51034, 'b' },
+		{ "mclk2", 0x51050, 'b' },
+		{ "mclk3", 0x5106c, 'b' },
+		{ "mclk0 RCG", 0x51000, 'r' },
+		{ "mclk0 RCG config", 0x51004, 'c' },
+		{ "mclk1 RCG", 0x5101c, 'r' },
+		{ "mclk1 RCG config", 0x51020, 'c' },
+		{ "csiphy0", 0x55018, 'b' },
+		{ "csid0", 0x5504c, 'b' },
+	};
+	static vm_offset_t gcc;
+
+	if (gcc == 0) {
+		gcc = ml_io_map(WILLOW_GCC, WILLOW_GCC_SIZE);
+	}
+	willow_cam_looks++;
+	printf("willow: cam: look %d, GCC (0x1400000), nothing written:\n", willow_cam_looks);
+	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+		uint32_t v = *(volatile uint32_t *)(gcc + regs[i].offset);
+
+		switch (regs[i].kind) {
+		case 'g':
+			printf("willow: cam:   %-16s +%#x = %#010x: %s\n", regs[i].name, regs[i].offset, v,
+			    (v & 0x80000000U) ? "powered" : "OFF");
+			break;
+		case 'b':
+			printf("willow: cam:   %-16s +%#x = %#010x: %s%s\n", regs[i].name, regs[i].offset, v,
+			    (v & 0x80000000U) ? "OFF" : "running", (v & 1) ? ", enabled" : "");
+			break;
+		case 'r':
+			printf("willow: cam:   %-16s +%#x = %#010x: root %s\n", regs[i].name, regs[i].offset, v,
+			    (v & 0x80000000U) ? "OFF" : "on");
+			break;
+		default:
+			printf("willow: cam:   %-16s +%#x = %#010x: source %u, divider field %u, mode %u\n", regs[i].name,
+			    regs[i].offset, v, (v >> 8) & 7, v & 0x1f, (v >> 12) & 3);
+			break;
+		}
+	}
+}
+
+static int
+sysctl_willow_cam_look SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int value = willow_cam_looks, error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (!bus_setup()) {                     /* (willow only) */
+		return ENODEV;
+	}
+	if (value == 1) {
+		willow_cam_look();
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_kern_redwood, OID_AUTO, willow_cam_look, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_willow_cam_look, "I", "write 1: the cameras' power domain and clocks in the log (read only); read: looks so far");
