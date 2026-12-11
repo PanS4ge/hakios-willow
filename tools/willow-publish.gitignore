@@ -1,0 +1,106 @@
+# hakios-willow, the `willow` branch: the willow port in one checkout -- the kernel side and the
+# userland side of HackiOS together (tools/willow-publish.sh makes it). A whitelist, as upstream's:
+# iOS's files, the phone's firmware, downloads and build output land in this tree too, and none of
+# them belongs in the repository.
+# A whitelist: the working tree also holds gigabytes of downloads, build output, logs, third-party
+# clones, files of iOS and the hackios-xnu-userland checkout (common/setup.sh), none of which belongs
+# in this repository. Nothing is tracked unless it is named here.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/LICENSE-userland
+!/common/
+!/docs/
+!/xl
+!/mkxnuimg.py
+# willow: the boot image packer (tools/willow-image.sh)
+!/build_willow_ios_trinket.py
+!/xnu-build.sh
+!/xnu-env.sh
+!/xnuloader/
+!/qemu/
+!/tools/
+!/xnu/
+!/xnu-deps/
+!/uefi/
+!/prebuilt/
+!/wifi/
+!/willow/
+!/userland/
+!/ios165/
+!/build_root_apfs.py
+!/assemble_system.py
+!/build_flash_system.py
+
+__pycache__/
+*~
+*.orig
+*.rej
+
+
+/xnuloader/*
+!/xnuloader/build.sh
+!/xnuloader/efi.h
+!/xnuloader/identity.h
+!/xnuloader/loader.c
+!/xnuloader/mkidentity.py
+!/xnuloader/mkpayload.py
+# willow: the loader's own headers (menu, boot screen, charging screen, fonts, language)
+!/xnuloader/*.h
+
+# willow: kept out -- kernel backups of earlier runs, build leftovers, probe output, others' images
+/prebuilt/*.run*
+/prebuilt/uefi/*.o
+/prebuilt/uefi/orig_shim.*
+/prebuilt/uefi/Mu-ginkgo_4GB.img
+/tools/*.exe
+/willow/out/
+
+/qemu/*
+!/qemu/*.sh
+!/qemu/*.py
+
+# of xnu-deps only what is ours; setup.sh fetches and builds the rest
+/xnu-deps/*
+!/xnu-deps/setup.sh
+!/xnu-deps/gen-iig-stubs.py
+!/xnu-deps/hostinc/
+!/xnu-deps/iig-impl/
+!/xnu-deps/host/
+/xnu-deps/host/*
+!/xnu-deps/host/bin/
+/xnu-deps/host/bin/*
+!/xnu-deps/host/bin/codesign
+!/xnu-deps/host/bin/iig
+!/xnu-deps/host/bin/install
+!/xnu-deps/host/bin/plutil
+!/xnu-deps/host/bin/sw_vers
+!/xnu-deps/host/bin/xcrun
+!/xnu-deps/host/bin/xnu-clang
+!/xnu-deps/build/
+/xnu-deps/build/*
+!/xnu-deps/build/pthread/
+/xnu-deps/build/pthread/*
+!/xnu-deps/build/pthread/build.sh
+!/xnu-deps/build/pthread/inc/
+!/xnu-deps/build/lzbitmap/
+/xnu-deps/build/lzbitmap/*
+!/xnu-deps/build/lzbitmap/unzbm.c
+!/xnu-deps/build/lzbitmap/libzbitmap.c
+!/xnu-deps/build/lzbitmap/libzbitmap.h
+/tools/android/f2fs-resize
+
+/userland/*
+!/userland/build.sh
+!/userland/build_static.sh
+!/userland/*.py
+!/userland/rc.*
+!/userland/com.redwood.*.plist
+!/userland/src/
+!/userland/libmini/
+!/userland/var/
+
+/ios165/*
+!/ios165/fetch.sh
+!/ios165/*.py

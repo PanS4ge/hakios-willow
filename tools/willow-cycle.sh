@@ -12,8 +12,8 @@
 set -u
 cd "$(dirname "$0")/.."
 export MSYS_NO_PATHCONV=1
-SERIAL=${WILLOW_SERIAL:-1644bc77}
-A="adb -s $SERIAL"
+SERIAL=${WILLOW_SERIAL:-}                       # empty: the one phone on the cable
+A="adb ${SERIAL:+-s $SERIAL}"
 W="python tools/willow.py"
 LOADER=0
 BOOT=1
@@ -25,7 +25,7 @@ for arg in "$@"; do
 	esac
 done
 
-state() { adb devices | awk -v s="$SERIAL" '$1 == s { print $2 }'; }
+state() { adb devices | awk -v s="$SERIAL" 'NR > 1 && NF >= 2 && (s == "" || $1 == s) { print $2; exit }'; }
 
 wait_recovery() {
 	for i in $(seq 1 60); do

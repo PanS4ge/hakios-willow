@@ -1,115 +1,226 @@
 # HackiOS on the Redmi Note 8T (willow)
 
-iOS 16.5 (XNU + the iPhone10,3 user space) on the Xiaomi Redmi Note 8T — `willow`, Snapdragon 665
-(SM6125 "trinket"), Adreno 610 — ported from [HackiOS](https://github.com/oosexgang/hackios-xnu-kernel).
+iOS 16.5 on the Xiaomi Redmi Note 8T (`willow`, Snapdragon 665 / SM6125, Adreno 610): Apple's open-source
+XNU kernel with this port's drivers, and the unmodified iOS 16.5 user space of the iPhone X on top of it.
+It boots from the phone's own flash, with no PC needed.
 
-> Branches: **`main`** — kernel patches, XNU loader,
-> UEFI, tools and [`willow/`](willow/) (probe scripts); **`userland`** — init, test programs, job lists,
-> Mesa/Metal glue, the turnip patches. Upstream's own README: [docs/hackios-upstream-README.md](docs/hackios-upstream-README.md).
+A port of [HackiOS](https://github.com/oosexgang/hakios-xnu-kernel) by OOSEX GANG, which runs on the
+POCO X5 Pro. **Everything for willow is on this branch, `willow`.** The repository's other branches
+(`common`, `main`, `mtk`, `opencore`, …) come from that upstream project, which this repository is a
+fork of. You do not need them.
 
-## What works and what does not
+> This is a research project, not a daily driver: no Wi-Fi, no SIM, no sound, no camera. Installing it
+> **replaces Android** on the phone. No files of Apple's iOS are in this repository: you download
+> iOS 16.5 yourself, from Apple's servers, with the scripts in `ios165/`.
 
-| Part | Status | Notes |
+## What works
+
+| Part | | Notes |
 |---|---|---|
-| Boot (UEFI → XNU loader → XNU) | ✅ Works | Mu-Silicium UEFI with the HackiOS patch, booted from RAM by `fastboot boot` |
-| All 8 CPU cores | ✅ Works | two clusters (MPIDR per core), PSCI |
-| iOS 16.5 to the home screen | ✅ Works | root on the `system` partition, launchd, SpringBoard |
-| CPU without LSE atomics | ✅ Works | the Kryo 260 lacks ARMv8.1 atomics; the kernel emulates them |
-| Storage (eMMC) | ✅ Works | through the loader; GPT partitions as block devices |
-| Writable `/private/var` | ✅ Works | Apple HFS+ in the kernel, on `userdata` (`ufs_write=data var_disk=1`) |
-| Display (1080×2340) | ✅ Works | NT36672A video mode, the UEFI framebuffer |
-| Touchscreen | ✅ Works | Novatek NT36xxx over SPI (`touchscreen=1`) |
-| Power and volume keys | ✅ Works | PM6125 PON, gpio-keys |
-| GPU (Adreno 610) | ✅ Works | power-up, zap shader, secure mode exit, kept on for the system (`gpu=1`) |
-| UI on the GPU (OpenGL ES) | ✅ Works | Mesa freedreno draws CoreAnimation (`GL=1`), 4–26 fps; frame to panel by the GPU's 2D engine (`fb_gpu=1`) |
-| Metal | ✅ Works | this port's Metal driver: all MTLDevice methods, compute kernels, a triangle checked against softpipe |
-| Vulkan | ✅ Works (test) | Mesa turnip, Vulkan 1.0: fill/copy/compute checked word by word; no WSI yet |
-| CPU frequency, Silver cluster | ✅ Works | 1.8 GHz through OSM (`osm=1`) |
-| CPU frequency, Gold cluster | ⚠️ Partly | OSM is on, but the Gold cores run at 300 MHz |
-| USB device mode | ✅ Works | DWC3 + QUSB2 from scratch; Windows enumerates "Redmi Note 8T (iOS)" (1209:0001) |
-| USB networking (CDC-NCM) | ⚠️ Partly | `usb=9`: Windows binds UsbNcm, frames arrive, nothing goes out yet; no address on `en0` |
-| SSH | ❌ No | needs USB networking or Wi-Fi first |
-| Modem (MPSS) boot | ✅ Works | TrustZone PAS, SMEM, SMP2P, GLINK, QRTR (`mss_step=1…10`) |
-| Modem's services from our side | ✅ Works | `mss_step=11`: service locator (pd-mapper), RMTFS (EFS in memory, never written back), TFTP over QRTR; the modem comes up with ~40 QMI services |
-| Wi-Fi (WCN3990) | ❌ No | the modem loads `wlanmdsp.mbn`, the Wi-Fi domain starts and asserts at once (`platform_main.c:platform_main_task:230`) |
-| Mobile network, calls, SMS | ❌ No | the modem runs, nothing on our side talks to it |
-| Bluetooth | ❌ No | |
-| Sound | ❌ No | |
-| Cameras | ❌ No | |
-| Battery / charging | ❌ No | no fuel gauge or charger driver |
-| Sensors, NFC, vibration | ❌ No | |
-| Booting without a PC | ❌ No | every run is `fastboot boot` from RAM; nothing is flashed but `system` (the iOS volume) |
+| Boot from flash | ✅ | Mu-Silicium UEFI on `boot` → this port's loader on `/cache` → XNU; about 30 s from the menu to iOS |
+| Boot menu | ✅ | iOS, iOS sharp (3×), verbose, restart, OrangeFox, fastboot, power off, language (English/Polish); volume keys + power |
+| iOS 16.5 | ✅ | home screen, lock screen, Settings, Safari, the built-in apps |
+| CPU | ✅ | all 8 cores: Silver 1.8 GHz, Gold 2.0 GHz (OSM); the missing LSE atomics are emulated |
+| Storage | ✅ | eMMC, through the loader |
+| Apps and settings kept | ✅ | `/var` lives in RAM, is restored from flash at boot and saved every 10 minutes and at power-off |
+| Display | ✅ | 1080×2340, NT36672A, scale 2 by default |
+| Brightness, screen off | ✅ | KTD3137 backlight; the Control Center slider works |
+| Touchscreen, buttons | ✅ | Novatek NT36xxx; power, volume |
+| GPU | ✅ | Adreno 610 at 950 MHz; the UI is drawn with OpenGL ES (Mesa freedreno) |
+| Battery level, charging | ✅ | from the PMIC; the loader shows a charging screen |
+| Clock | ✅ | the PMIC's RTC |
+| Vibration | ✅ | PMI632 vibrator, driven by iOS's haptics |
+| USB networking | ✅ | CDC-NCM to a PC: a console (`tools/willow.py`) and internet through Windows' Internet Connection Sharing |
+| Sileo, TrollStore | ✅ | rootless Procursus under `/var/jb` |
+| Wi-Fi | ❌ | the modem starts; its Wi-Fi firmware stops 1 ms after it comes up ([below](#wi-fi-where-it-stands)) |
+| Bluetooth | ❌ | |
+| SIM, calls, mobile data | ❌ | the modem runs, nothing on our side talks to it |
+| Sound | ❌ | iOS has its audio output; the speaker amplifier (MAX98927) answers; nothing plays yet |
+| Cameras | ❌ | being written: [docs/willowcam.md](docs/willowcam.md) |
+| Sensors, NFC, fingerprint | ❌ | |
 
-Known bug: `backboardd` sometimes dies with SIGBUS (out of a 32 KB malloc buffer) with `glasync=1`
-and `/var` on the disk.
+What is being worked on, and in what order: [docs/PLAN-willow-reszta.md](docs/PLAN-willow-reszta.md) (in Polish).
+
+## Installing
+
+This takes an afternoon and some care. It was done on Windows; the commands below are for **Git Bash**
+(the terminal of Git for Windows).
+
+### What you need
+
+- A Redmi Note 8T (willow) with its **bootloader unlocked** (Xiaomi's Mi Unlock tool). Tested on a 4 GB model.
+- **OrangeFox recovery** for willow, flashed to `recovery` (`fastboot flash recovery OrangeFox.img`).
+- A Windows PC with [Git for Windows](https://git-scm.com/download/win), [Python 3](https://www.python.org/),
+  [LLVM](https://github.com/llvm/llvm-project/releases) (clang and lld, in `C:\Program Files\LLVM`),
+  [7-Zip](https://www.7-zip.org/) 23 or newer and Android's
+  [platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`, `fastboot`) on the `PATH`.
+- About 15 GB of free disk space: iOS 16.5 is downloaded from Apple (about 7 GB) and unpacked.
+
+### What it overwrites
+
+`boot`, `system`, the files in `/cache/EFI`, and part of `userdata` (the saved `/var`, 8 GiB into it).
+Android and its data are gone afterwards. To go back, flash a MIUI fastboot ROM with Xiaomi's flash tool.
+
+### 1. Back up the phone's own partitions
+
+Boot into OrangeFox, connect the cable, and keep these files somewhere safe and private. `persist`,
+`modemst1`, `modemst2`, `fsg` and `fsc` hold the phone's IMEI, MAC addresses and calibration:
+
+```bash
+mkdir -p backup
+for p in persist modemst1 modemst2 fsg fsc boot; do adb pull /dev/block/by-name/$p backup/$p.img; done
+```
+
+### 2. Get the code
+
+```bash
+git clone -b willow https://github.com/PanS4ge/hakios-willow.git
+cd hakios-willow
+export MSYS_NO_PATHCONV=1          # keeps Git Bash from rewriting the phone's /paths in adb commands
+```
+
+### 3. Get iOS 16.5 (20F66, iPhone X)
+
+It has to be exactly this version: the port's libraries hook fixed addresses in it.
+
+```bash
+cd ios165
+python fetch-from-ipsw.py 096-04088-077.dmg rootfs.dmg        # the root filesystem, 4.7 GB
+python fetch-from-ipsw.py 096-04666-078.dmg cryptex-os.dmg    # the OS cryptex, 2.7 GB
+python fetch-from-ipsw.py 096-03536-083.dmg cryptex-app.dmg   # the App cryptex (Safari and others)
+python unpack-windows.py
+cd ..
+```
+
+`fetch-from-ipsw.py` reads only these three disk images out of Apple's IPSW and resumes broken downloads.
+`unpack-windows.py` explains in its header what it needs (7-Zip, and a decompressor for Apple's LZBITMAP).
+
+### 4. Take the phone's firmware
+
+Two pieces of the phone's own firmware are needed. They are not in this repository. In OrangeFox:
+
+```bash
+adb shell mount /vendor
+mkdir -p fw-a610 fw-touch
+for f in a610_zap.mdt a610_zap.b00 a610_zap.b01 a610_zap.b02 a630_sqe.fw; do adb pull /vendor/firmware/$f fw-a610/; done
+adb pull /vendor/firmware/novatek_ts_ebbg_fw.bin fw-touch/novatek_ts_fw.bin
+```
+
+The touch firmware depends on the panel your phone has. `novatek_ts_ebbg_fw.bin` is right for the
+Shenchao/EBBG panel. Other phones may need `novatek_ts_tianma_fw.bin`: compare
+`adb shell cat /proc/nvt_fw_version` under Android with the files' versions. Without `fw-a610`
+the UI is drawn by the CPU (slower). Without the touch firmware there is no touch.
+
+### 5. Build
+
+```bash
+bash userland/build_static.sh init var_store rcon willow_scale     # the port's own programs (LLVM)
+python build_flash_system.py                                        # userland/system.apfs: iOS for `system`
+python build_root_apfs.py                                           # userland/root.apfs: the port's files
+cp prebuilt/loader.efi xnuloader/loader.efi                         # or build it: bash xnuloader/build.sh
+bash tools/willow-image.sh                                          # out/willow-ios-trinket.img for `boot`
+```
+
+The kernel comes ready-made in `prebuilt/` (`prebuilt/SHA256SUMS`). To build it yourself, see
+[Building](#building).
+
+### 6. Flash
+
+The phone in OrangeFox, on the cable:
+
+```bash
+python -u tools/flash_system_chunks.py                              # `system`, about 3 minutes
+adb shell "mount /cache; mkdir -p /cache/EFI/BOOT"
+adb push xnuloader/loader.efi /cache/EFI/BOOT/BOOTAA64.EFI
+adb push out/willow-ios-trinket.img /tmp/boot.img
+adb shell "dd if=/tmp/boot.img of=/dev/block/by-name/boot bs=4M; sync"
+adb reboot
+```
+
+### 7. First start
+
+The menu appears: Volume +/− choose, Power confirms, and after 6 seconds it starts iOS by itself.
+The first start is slow (about 13 minutes): iOS indexes its apps. After that it takes about 30 seconds.
+Shut the phone down from iOS (hold Power, slide) so that `/var` is saved; it is also saved every 10 minutes.
+
+### Updating
+
+Once iOS runs and the cable is in, save `/var` first; then `tools/willow-cycle.sh` does a whole round: it
+restarts into OrangeFox, keeps the last boot's log in `out/`, flashes `out/willow-ios-trinket.img`
+(`--loader`: the loader too), and starts iOS again:
+
+```bash
+python tools/willow.py run /redwood/bin/var_store save
+bash tools/willow-cycle.sh --loader
+```
+
+`tools/willow.py` is the USB console: `run CMD`, `push`, `pull`, `dmesg`, `screenshot`.
 
 ## Wi-Fi: where it stands
 
-What the kernel does in `bsd/dev/redwood_mss.c` (`mss_step=11`), and what the modem answers:
+`bsd/dev/redwood_mss.c` starts the modem and answers it (boot argument `mss_step=11`): QRTR, the service
+locator, RMTFS, TFTP and the service registry. The modem then reads the Wi-Fi firmware
+(`wlanmdsp.mbn`) and starts the Wi-Fi domain. **1.1 ms after that domain comes up, it stops**:
+`Asserted in platform_main.c:platform_main_task:230`. In the 1.16 s between loading and starting it
+asks nothing of us. So it fails in its own start-up, not on one of our answers. Ruled out so far: the
+WCN3990's supplies, TFTP, the service registry, the RMTFS buffer's permissions, and the MSA memory
+(iOS does not use that memory). Next: compare with what Android sets up before the domain starts.
+The timeline: [docs/PLAN-willow-reszta.md](docs/PLAN-willow-reszta.md), point 7.
 
-1. We announce three QRTR services: the locator (0x40), RMTFS (0x0e), TFTP (0x1000).
-2. RMTFS: the modem opens `/boot/modem_fs1`, `modem_fs2`, `modem_fsg`, gets a 2 MB buffer that
-   TrustZone has assigned to it (MP_ASSIGN), reads its EFS → it announces ~40 services.
-3. Locator: `tms/servreg`, `kernel/elf_loader` → the Wi-Fi domain `msm/modem/wlan_pd` is started.
-4. TFTP: `/readwrite/server_check.txt` written, `wlanmdsp.mbn` (3.7 MB) read from the `modem` partition.
-5. servreg notifier: the Wi-Fi domain goes `UP` — and 1.6 ms later the modem reports
-   `EF:wlan_process:0x1:qmi_platform:0xa6:cmnos_thread.c:3968:Asserted in platform_main.c:platform_main_task:230`.
+## Building
 
-Ruled out: the WCN3990's supplies (L8, L9, L16, L17, L23 through the RPM), TFTP delivery (`seek`,
-`rsize`), a servreg listener. Open leads: the MSA region (`wlan_msa_region@53300000`),
-`tms/pdr_enabled`, the GLINK channels the modem opens (DS, DATA*), and comparing with stock Android.
+- **Kernel**: on Linux (a Debian VM was used), with upstream's toolchain (theos and the iPhoneOS 16.5
+  SDK; see [docs/hackios-upstream-README.md](docs/hackios-upstream-README.md)):
+  `WIFI_ATH11K=0 ./xnu-build.sh -j8 -k`, then copy `mach.development.bcm2837` from `xnu-src/.../BUILD/obj/`
+  to `prebuilt/`. The port's kernel files are in `xnu/files/`.
+- **Loader**: on Windows, with LLVM: `PATH="/c/Program Files/LLVM/bin:$PATH" bash xnuloader/build.sh`.
+  `python tools/render_menu.py out/menu` draws the menu to PNG files without a phone.
+- **OpenGL ES** (optional, for the GPU-drawn UI): Mesa with `tools/mk-mesa.sh` and the bridge from
+  `userland/src/eagl.c`, both on Linux, into `gl-willow/`.
+- **The audio plug-in** (optional, it carries iOS's haptics to the vibrator): `userland/src/audio_plugin.c`,
+  built as a bundle with the iOS SDK, into `audio-willow/RedwoodAudio`.
+- **Sileo** (optional): `tools/mk-jb.sh`.
+
+The kernel's command line is in `tools/willow-cmdline.txt`. It may be at most 607 characters, the
+loader's own included, and `tools/willow-image.sh` checks that.
 
 ## Hardware
 
 | | |
 |---|---|
-| SoC | SM6125, 4× Kryo 260 Gold + 4× Silver, no LSE, no FP16 |
-| RAM | 4 GB (3.55 GiB visible) |
+| SoC | SM6125: 4× Kryo 260 Gold + 4× Silver, no LSE atomics |
+| RAM | 4 GB (3 GB models are untested) |
 | Storage | eMMC |
-| Panel | Novatek NT36672A (Tianma), video mode, 1080×2340 |
-| GPU | Adreno 610, chip ID 0x6010000 |
-| USB | DWC3 3.30a at 0x4e00000, high-speed only, QUSB2 PHY |
-| Wi-Fi | WCN3990, firmware on the modem |
-
-## Building and running
-
-On Linux (WSL Ubuntu was used), with upstream's toolchain (`common/setup.sh`, theos with the
-iPhoneOS 16.5 SDK) and your own iOS 16.5 files, as upstream describes:
-
-```bash
-WIFI_ATH11K=0 ./xnu-build.sh -j8                            # the kernel
-FLASHBOOT=1 CRYPTEXES=flash REST=1 GL=1 userland/build.sh   # the small image (branch userland)
-willow/scripts/iosimg.sh 240 "gpu=1 fb_gpu=1 osm=1 touchscreen=1 fbwidth=1080 fbheight=2340 fb_beat=0 sb_statusbar=1 ufs_write=data var_disk=1"
-```
-
-Then, with TWRP on the phone (Windows):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File willow\scripts\trial.ps1 -Name try1
-```
-
-`trial.ps1` reboots to the bootloader, `fastboot boot`s `out/willow-ios.img`, waits for the phone to
-come back in TWRP and reads the kernel's log from the `logdump` partition. See [willow/](willow/) for
-the other scripts and the boot arguments.
-
-## Boot arguments (device=willow)
-
-| Argument | |
-|---|---|
-| `gpu=1`, `fb_gpu=1`, `glasync=1` | the GPU kept on; frames by its 2D engine; asynchronous GL flush |
-| `osm=1`, `osm_dump=1` | Silver at full speed; read both clusters' OSM |
-| `touchscreen=1` | the touchscreen |
-| `ufs_write=data var_disk=1` | `/private/var` on HFS+ in `userdata` |
-| `usb=N` | USB bring-up, steps 1…9 (9: CDC-NCM, `en0`) |
-| `mss_step=N` | modem bring-up, steps 1…11 (`mss_listen`, `mss_serve`, `mss_wlan_power`, `mss_servreg`) |
-| `net_trace=N` | log the first N frames of `en0` |
+| Panel | Novatek NT36672A, video mode, 1080×2340 (Shenchao or Tianma, by phone) |
+| GPU | Adreno 610 |
+| PMICs | PM6125, PMI632 (charger, fuel gauge, vibrator) |
+| Speaker amplifier | MAX98927 (on this phone; others may have a TAS2562/TAS2563) |
+| Wi-Fi / Bluetooth | WCN3990, Wi-Fi firmware on the modem |
 
 ## Safety
 
-The phone's `persist`, `modemst1/2`, `fsg` and `fsc` hold its IMEI, MAC addresses and calibration.
-Keep backups of them private. Nothing from iOS, no firmware and no dumps of the phone are in this
-repository.
+Keep the backups from step 1 private: they contain the phone's IMEI. This repository has no files of
+iOS and none of the phone's firmware. `prebuilt/uefi` holds the Mu-Silicium UEFI build and the phone's
+stock device tree.
 
-## License
+## Credits and license
 
-As upstream: see [LICENSE](LICENSE).
+- [HackiOS](https://github.com/oosexgang/hakios-xnu-kernel) by OOSEX GANG: the kernel work, the loader,
+  the userland. The kernel side is under the Apple Public Source License 2.0 ([LICENSE](LICENSE)), the
+  userland side under MIT ([LICENSE-userland](LICENSE-userland)). Third-party code keeps its own
+  license: [prebuilt/NOTICES.md](prebuilt/NOTICES.md).
+- The willow port: first commits by Floppik; continued by [PanS4ge](https://github.com/PanS4ge), with
+  code written together with Claude (Anthropic).
+- Also used: [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) (UEFI), OrangeFox, Mesa,
+  Procursus, Sileo, TrollStore.
+
+HackiOS is an independent research project and is not affiliated with, authorised or endorsed by Apple
+Inc. iOS, iPhone and Apple are trademarks of Apple Inc.
+
+## Po polsku
+
+iOS 16.5 na Redmi Note 8T: startuje z pamięci telefonu, bez komputera. Działają: ekran, dotyk, przyciski,
+GPU, jasność, bateria, wibracje, Safari, Sileo i TrollStore, internet przez kabel USB. Nie działają:
+Wi-Fi, SIM, dźwięk, aparat. Instalacja **usuwa Androida**. Instrukcja jest wyżej, w części
+[Installing](#installing). Wszystko jest w gałęzi `willow`; pozostałe gałęzie pochodzą z projektu
+HackiOS, z którego to repozytorium jest forkiem.

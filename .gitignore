@@ -9,6 +9,8 @@
 !/docs/
 !/xl
 !/mkxnuimg.py
+# willow: the boot image packer (tools/willow-image.sh)
+!/build_willow_ios_trinket.py
 !/xnu-build.sh
 !/xnu-env.sh
 !/xnuloader/

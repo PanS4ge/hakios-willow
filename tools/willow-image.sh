@@ -5,7 +5,13 @@
 set -eu -o pipefail
 cd "$(dirname "$0")/.."
 export MSYS_NO_PATHCONV=1
-U=${WILLOW_USERLAND:-../willow-hackios-userland/userland}
+if [ -n "${WILLOW_USERLAND:-}" ]; then
+	U=$WILLOW_USERLAND
+elif [ -d userland/src ]; then
+	U=userland                                      # one checkout of github.com/PanS4ge/hakios-willow
+else
+	U=../willow-hackios-userland/userland           # the two halves side by side
+fi
 CMD="$(cat tools/willow-cmdline.txt)"
 if [ -s tools/willow-rtc-offset.txt ]; then
 	CMD="$CMD rtc_offset=$(cat tools/willow-rtc-offset.txt)"

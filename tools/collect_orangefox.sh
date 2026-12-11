@@ -13,7 +13,7 @@
 set -u
 export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/.."
-A="adb -s ${SERIAL:-1644bc77}"
+A="adb ${SERIAL:+-s $SERIAL}"
 OUT=out/collect
 UL=../willow-hackios-userland
 mkdir -p $OUT $UL/fw-a610 $UL/fw-camera
