@@ -123,6 +123,8 @@ class Node:
 
 
 def read_tree(path, name=''):
+    if os.name == 'nt' and not path.startswith('\\\\?\\'):
+        path = '\\\\?\\' + os.path.abspath(path)
     st = os.lstat(path)
     if stat.S_ISDIR(st.st_mode):
         node = Node(name, st.st_mode)
@@ -140,7 +142,7 @@ def read_tree(path, name=''):
 
 def apply_manifest(root, manifest):
     for raw in open(manifest, 'rb'):
-        fields = raw.rstrip(b'\n').split(b'\t')
+        fields = raw.rstrip(b'\r\n').split(b'\t')
         if len(fields) < 4 or not fields[3]:
             continue
         mode, uid, gid = int(fields[0], 8), int(fields[1]), int(fields[2])
@@ -345,9 +347,13 @@ class Volume:
                     continue
                 if kind == 'rsrc':
                     sid = self.new_oid()
-                    self.spool.seek(0, 2)
-                    self.data[sid] = ('spool', self.spool.tell(), len(rsrc))
-                    self.spool.write(rsrc)
+                    pos = self.spool.seek(0, 2)
+                    written = 0
+                    while written < len(rsrc):
+                        n = self.spool.write(rsrc[written:])
+                        assert n and n > 0
+                        written += n
+                    self.data[sid] = ('spool', pos, len(rsrc))
                     self.decmpfs[node.oid] = (struct.pack('<IIQ', DECMPFS_MAGIC, DECMPFS_ZLIB_RSRC, node.size), sid)
                     continue
             self.data[node.oid] = ('file', node.source, node.size)
@@ -896,7 +902,13 @@ class Container:
                                 left -= len(chunk)
                     else:
                         v.spool.seek(where)
-                        f.write(v.spool.read(size))
+                        left = size
+                        while left > 0:
+                            chunk = v.spool.read(min(left, 1 << 22))
+                            if not chunk:
+                                raise RuntimeError('spool truncated at %d' % where)
+                            f.write(chunk)
+                            left -= len(chunk)
         return free_total
 
 
@@ -910,7 +922,7 @@ def main():
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')
     args = ap.parse_args()
     vols = []
-    spool = open(args.output + '.spool', 'w+b') if args.compress else None
+    spool = open(args.output + '.spool', 'w+b', buffering=0) if args.compress else None
     for i, spec in enumerate(args.volumes):
         name, _, rest = spec.partition('=')
         parts = rest.split(',')

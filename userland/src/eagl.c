@@ -208,6 +208,23 @@ static void split_ab(uint64_t frame, uint64_t flush);
 #include "eagl_gen.h"
 #undef EAGL_GEN_DECLARATIONS
 
+/*
+ * snprintf answers with the length the text would have had, not with what fit: added up as it is,
+ * the count runs past the buffer, the next append is told it has (size_t)-something bytes, and a
+ * memcpy of the count spills over what follows (frame_functions' said[] ran into formats[]: a
+ * texture's name became a pointer into the heap and backboardd died in strlen, 11.12). The count
+ * stops at the buffer's last byte instead.
+ */
+static size_t
+fit(size_t used, int n, size_t size)
+{
+	if (n < 0) {
+		return used;
+	}
+	return used + (size_t)n >= size ? size - 1 : used + (size_t)n;
+}
+#define APPEND(buf, used, ...) ((used) = fit((used), snprintf((buf) + (used), sizeof(buf) - (used), __VA_ARGS__), sizeof(buf)))
+
 static void
 say(const char *format, ...)
 {
@@ -244,7 +261,7 @@ eagl_trace_floats(const float *values, int count)
 	int n = 7;
 
 	for (int i = 0; i < count && i < 16 && n < 480; i++) {
-		n += snprintf(line + n, sizeof(line) - (size_t)n, " %g", (double)values[i]);
+		n = (int)fit((size_t)n, snprintf(line + n, sizeof(line) - (size_t)n, " %g", (double)values[i]), sizeof(line));
 	}
 	line[n++] = '\n';
 	write(2, line, (size_t)n);
@@ -615,7 +632,7 @@ split_report(struct eagl *e)
 			}
 		}
 		if (best[k] != 0 && split_slot[best[k]] != 0) {
-			n += (size_t)snprintf(top + n, sizeof(top) - n, "%s%s %llu", k ? ", " : "", eagl_slot_name(best[k] * 8),
+			APPEND(top, n, "%s%s %llu", k ? ", " : "", eagl_slot_name(best[k] * 8),
 			    SPLIT_US(split_slot[best[k]]));
 			n = n < sizeof(top) ? n : sizeof(top) - 1;
 		}
@@ -897,7 +914,7 @@ surface_to_texture(struct eagl *e, struct image *image)
 			for (int i = 0; i < 16; i++) {
 				size_t at = (size_t)(i * (image->width - 1) / 15) * 2;
 
-				used += (size_t)snprintf(entries + used, sizeof(entries) - used, " %u/%u", base[at], base[at + 1]);
+				APPEND(entries, used, " %u/%u", base[at], base[at + 1]);
 			}
 			say("gl-at:     a table; sixteen of its entries, first to last:%s\n", entries);
 		}
@@ -1038,7 +1055,7 @@ say_sizes(void)
 		glBindTexture(GL_TEXTURE_2D, name);
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
-		used += (size_t)snprintf(line + used, sizeof(line) - used, " %u:%dx%d", name, width, height);
+		APPEND(line, used, " %u:%dx%d", name, width, height);
 	}
 	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
 	say("redwood-gl: glshow: the textures there are:%s\n", line);
@@ -1542,10 +1559,10 @@ trace_uniforms(struct eagl *e)
 
 			glGetUniformfv(e->program, place + k, values);
 			if (size > 1) {
-				used += (size_t)snprintf(line + used, sizeof(line) - used, " [%d]", k);
+				APPEND(line, used, " [%d]", k);
 			}
 			for (unsigned c = 0; c < floats; c++) {
-				used += (size_t)snprintf(line + used, sizeof(line) - used, " %.6g", (double)values[c]);
+				APPEND(line, used, " %.6g", (double)values[c]);
 			}
 		}
 		eagl_trace("      %s (%d) =%s\n", name, place, line);
@@ -1620,7 +1637,7 @@ trace_draw(struct eagl *e, GLenum type, const void *indices, GLint first, GLsize
 		glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &wrap_s);
 		glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &wrap_t);
 		glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &filter);
-		used += (size_t)snprintf(textures + used, sizeof(textures) - used, " [%u] %u (%d x %d, %#x, wrap %#x/%#x, mag %#x)",
+		APPEND(textures, used, " [%u] %u (%d x %d, %#x, wrap %#x/%#x, mag %#x)",
 		    unit, e->bound[unit], width, height, (unsigned)format, (unsigned)wrap_s, (unsigned)wrap_t, (unsigned)filter);
 	}
 	glActiveTexture(GL_TEXTURE0 + e->unit);
@@ -1641,22 +1658,22 @@ trace_draw(struct eagl *e, GLenum type, const void *indices, GLint first, GLsize
 			}
 			at += (size_t)vertex * (size_t)(e->arrays[a].stride ? e->arrays[a].stride :
 			    size * (e->arrays[a].type == GL_FLOAT ? 4 : e->arrays[a].type == GL_HALF_FLOAT ? 2 : 1));
-			used += (size_t)snprintf(line + used, sizeof(line) - used, " [%u]", a);
+			APPEND(line, used, " [%u]", a);
 			for (GLint c = 0; c < size; c++) {
 				if (e->arrays[a].type == GL_FLOAT) {
 					float value;
 
 					memcpy(&value, at + 4 * c, 4);
-					used += (size_t)snprintf(line + used, sizeof(line) - used, " %.5g", (double)value);
+					APPEND(line, used, " %.5g", (double)value);
 				} else if (e->arrays[a].type == GL_HALF_FLOAT) {
 					/* (a layer's colour comes this way: four half floats, not four bytes) */
 					uint16_t half;
 
 					memcpy(&half, at + 2 * c, 2);
-					used += (size_t)snprintf(line + used, sizeof(line) - used, " %.4g",
+					APPEND(line, used, " %.4g",
 					    (double)half_float(half));
 				} else {
-					used += (size_t)snprintf(line + used, sizeof(line) - used, " %u", at[c]);
+					APPEND(line, used, " %u", at[c]);
 				}
 			}
 		}
@@ -1741,7 +1758,7 @@ trace_placed_draw(struct eagl *e, GLenum mode, GLenum type, const void *indices,
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
 		image = image_of(e, e->bound[unit]);
-		used += (size_t)snprintf(textures + used, sizeof(textures) - used, " [%u] %u (%d x %d, %#x%s)", unit, e->bound[unit],
+		APPEND(textures, used, " [%u] %u (%d x %d, %#x%s)", unit, e->bound[unit],
 		    width, height, (unsigned)format, image == NULL ? "" : image->shared ? ", a surface's memory" :
 		    image->wrapped ? ", a copy of wrapped memory" : ", a copy of a surface");
 	}
@@ -2473,7 +2490,7 @@ census_draw(struct eagl *e, unsigned function, unsigned kind)
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
 		glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &format);
-		used += (size_t)snprintf(textures + used, sizeof(textures) - used, " [%u] %d x %d (%#x)", unit, width, height,
+		APPEND(textures, used, " [%u] %d x %d (%#x)", unit, width, height,
 		    (unsigned)format);
 	}
 	glActiveTexture(GL_TEXTURE0 + e->unit);
@@ -2489,7 +2506,7 @@ census_draw(struct eagl *e, unsigned function, unsigned kind)
 	}
 	used = 0;
 	for (unsigned i = 0; i < function_given[function] && used < sizeof(numbers) - 16; i++) {
-		used += (size_t)snprintf(numbers + used, sizeof(numbers) - used, " %.3g", (double)function_values[function][i]);
+		APPEND(numbers, used, " %.3g", (double)function_values[function][i]);
 	}
 	glGetIntegerv(GL_BLEND_SRC_RGB, &source);
 	glGetIntegerv(GL_BLEND_DST_RGB, &destination);
@@ -2515,17 +2532,17 @@ frame_functions(struct eagl *e)
 
 	for (unsigned f = 0; f < 90 && used < sizeof(text) - 40; f++) {
 		if (frame_refused[f] != 0) {
-			used += (size_t)snprintf(text + used, sizeof(text) - used, " refused %u %s x%u;", f, census_name(f), frame_refused[f]);
+			APPEND(text, used, " refused %u %s x%u;", f, census_name(f), frame_refused[f]);
 		}
 		for (unsigned k = 0; k < CENSUS_KINDS; k++) {
 			if (frame_noprog[f][k] != 0 && used < sizeof(text) - 40) {
-				used += (size_t)snprintf(text + used, sizeof(text) - used, " %u %s kind %u x%u;", f, census_name(f), k,
+				APPEND(text, used, " %u %s kind %u x%u;", f, census_name(f), k,
 				    frame_noprog[f][k]);
 			}
 		}
 	}
 	if (group_covered + group_laid + group_flattened != 0 && used < sizeof(text) - 60) {
-		used += (size_t)snprintf(text + used, sizeof(text) - used, " groups: %u covered, %u laid, %u flattened;", group_covered,
+		APPEND(text, used, " groups: %u covered, %u laid, %u flattened;", group_covered,
 		    group_laid, group_flattened);
 	}
 	group_covered = group_laid = group_flattened = 0;
@@ -2558,19 +2575,19 @@ census_report(void)
 			c->lately[k] = 0;
 		}
 		if ((drawn_lately != 0 || c->refused_lately != 0) && used_lately < sizeof(lately) - 40) {
-			used_lately += (size_t)snprintf(lately + used_lately, sizeof(lately) - used_lately, " %u %s x%u", f, census_name(f),
+			APPEND(lately, used_lately, " %u %s x%u", f, census_name(f),
 			    drawn_lately);
 			if (c->refused_lately != 0) {
-				used_lately += (size_t)snprintf(lately + used_lately, sizeof(lately) - used_lately, " (refused x%u)", c->refused_lately);
+				APPEND(lately, used_lately, " (refused x%u)", c->refused_lately);
 			}
 		}
 		if ((drawn != 0 || c->refused != 0) && used_all < sizeof(all) - 60) {
-			used_all += (size_t)snprintf(all + used_all, sizeof(all) - used_all, " %u %s x%u", f, census_name(f), drawn);
+			APPEND(all, used_all, " %u %s x%u", f, census_name(f), drawn);
 			if (c->draws[CENSUS_NOT_DRAWN] != 0) {
-				used_all += (size_t)snprintf(all + used_all, sizeof(all) - used_all, " (x%u not drawn)", c->draws[CENSUS_NOT_DRAWN]);
+				APPEND(all, used_all, " (x%u not drawn)", c->draws[CENSUS_NOT_DRAWN]);
 			}
 			if (c->refused != 0) {
-				used_all += (size_t)snprintf(all + used_all, sizeof(all) - used_all, " (refused x%u)", c->refused);
+				APPEND(all, used_all, " (refused x%u)", c->refused);
 			}
 		}
 		c->refused_lately = 0;
@@ -2662,7 +2679,7 @@ vblur_draw_begin(struct eagl *e, struct vblur_chain *chain, GLint enabled[4])
 			glPixelStorei(GL_PACK_ALIGNMENT, 4);
 			glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 			for (GLint y = 0; y < height && used < sizeof(said) - 32; y += 12) {
-				used += (size_t)snprintf(said + used, sizeof(said) - used, " %d:%u,%u,%u,%u", y, column[4 * y], column[4 * y + 1],
+				APPEND(said, used, " %d:%u,%u,%u,%u", y, column[4 * y], column[4 * y + 1],
 				    column[4 * y + 2], column[4 * y + 3]);
 			}
 			say("redwood-gl: the mask of the blur whose radius varies (texture %u, 1 x %d), from its first row:%s (error %#x)\n",
@@ -3595,10 +3612,10 @@ say_callers(const char *what)
 	callers[4] = (uintptr_t)__builtin_return_address(4);
 	for (unsigned i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
 		if (callers[i] < slide + CACHE_BASE || callers[i] >= slide + CACHE_BASE + length) {
-			used += (size_t)snprintf(line + used, sizeof(line) - used, " (not the cache)");
+			APPEND(line, used, " (not the cache)");
 			continue;
 		}
-		used += (size_t)snprintf(line + used, sizeof(line) - used, " %#lx", callers[i] - slide);
+		APPEND(line, used, " %#lx", callers[i] - slide);
 	}
 	say("redwood-gl: %s, asked for by%s\n", what, line);
 }
@@ -3637,10 +3654,10 @@ astc_thumbnail(GLenum internal, GLsizei width, GLsizei height, GLsizei size, con
 			seen++;
 			if ((mode & 0x1ff) == 0x1fc) {
 				flat++;
-				used += (size_t)snprintf(line + used, sizeof(line) - used, " %02x%02x%02x",
+				APPEND(line, used, " %02x%02x%02x",
 				    block[9], block[11], block[13]);
 			} else {
-				used += (size_t)snprintf(line + used, sizeof(line) - used, " ......");
+				APPEND(line, used, " ......");
 			}
 		}
 		say("redwood-gl: astc %u x %u, row %u:%s\n", across, down, by, line);

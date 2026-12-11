@@ -171,6 +171,60 @@ mount_cryptex(const char *name, const char *container, const char *flashdev)
 	check(1, what);
 }
 
+/*
+ * Boot-arg fbscale=2 (375 x 812 points at two pixels a point, see MiniIOMobileFramebuffer and
+ * src/willow_scale.c): iOS's wallpapers are made for the screen class 375w-812h@3x~iphone alone, so
+ * at scale 2 WallpaperKit finds none for the screen and the home and lock screens are black.  This
+ * image has a twin of each of those (willow-wallpaper/COLLECTION/NAME-375w-812h@2x~iphone.wallpaper, made by
+ * build_root_apfs.py: the description with the class at 2x, links to the original's animations); each
+ * collection's are put over its Wallpapers as a union mount, where the originals stay as they are.
+ */
+static void
+willow_wallpapers_2x(void)
+{
+	static char buf[4096];
+	char name[256], from[400], to[400];
+	const char *scale = boot_arg("fbscale");
+	off_t pos = 0;
+	ssize_t n;
+	int fd, bound = 0, failed = 0;
+
+	if (scale == NULL || strcmp(scale, "2") != 0) {
+		return;
+	}
+	strcpy(from, in_image("/willow-wallpaper"));
+	fd = open(from, O_RDONLY | O_DIRECTORY, 0);
+	while (fd >= 0 && (n = getdirentries(fd, buf, sizeof(buf), &pos)) > 0) {
+		for (char *p = buf; p < buf + n;) {
+			struct dirent *de = (struct dirent *)(void *)p;
+			size_t len = de->d_namlen;
+
+			if (de->d_reclen == 0) {
+				break;
+			}
+			p += de->d_reclen;
+			if (de->d_type != DT_DIR || de->d_name[0] == '.' || len >= sizeof(name)) {
+				continue;
+			}
+			memcpy(name, de->d_name, len);
+			name[len] = 0;
+			strcpy(from, join(in_image("/willow-wallpaper/"), name, ""));
+			strcpy(to, join("/flash/Library/Wallpaper/Collections/", name, "/Wallpapers"));
+			if (mount("bindfs", to, MNT_RDONLY | MNT_UNION, (void *)from) == 0) {
+				bound++;
+			} else {
+				printf("  bindfs %s on %s, union: %s\n", from, to, strerror(errno));
+				failed++;
+			}
+		}
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+	printf("  wallpapers at scale 2: %d collections\n", bound);
+	check(bound > 0 && failed == 0, "the wallpapers for scale 2 (fbscale=2) over iOS's own");
+}
+
 static void
 flash_root(const char *dev)
 {
@@ -215,6 +269,7 @@ flash_root(const char *dev)
 		}
 		check(ok, "Sileo's programs in /bin, over the volume's own");
 	}
+	willow_wallpapers_2x();
 
 	fd = open("/flash/private/var/staged_system_apps", O_RDONLY | O_DIRECTORY, 0);
 	while (fd >= 0 && (n = getdirentries(fd, buf, sizeof(buf), &pos)) > 0) {
@@ -265,6 +320,20 @@ flash_root(const char *dev)
 	 */
 	mount_cryptex("OS", ",c=1", devpath);
 	mount_cryptex("App", ",c=2", devpath);
+	/*
+	 * The package manager's prefix (Procursus with Sileo, tools/mk-jb.sh): too big for the boot image,
+	 * so on willow it is a container of its own on the flash, the fourth of the iOS volume's device, right
+	 * after the cryptexes; the boot volume has an empty jb for it.  Mounted there, it is what the graft
+	 * onto /var/jb below finds (mount_writable); not there, the directory stays empty and nothing is grafted.
+	 */
+	if (stat("/private/preboot/jb", &fw_st) == 0 && stat("/private/preboot/jb/usr", &fw_st) != 0) {
+		strcpy(name, join(devpath, ",c=3", ""));
+		ok = mount("apfs", "/private/preboot/jb", MNT_RDONLY, (void *)name) == 0;
+		if (!ok) {
+			printf("  the prefix from %s: %s\n", name, strerror(errno));
+		}
+		check(ok, "the package manager's prefix (container 3 of the flash) on /private/preboot/jb");
+	}
 	check(bind_dir("/private/preboot/redwood", "/redwood"), "this image back on /redwood");
 	flash_root_mode = 1;
 }
@@ -933,7 +1002,7 @@ mount_writable(void)
 	 * (/var/jb leads into /private/preboot there)
 	 */
 	jb = stat("/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/jb" :
-	    stat("/private/preboot/jb", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/private/preboot/jb" : NULL;
+	    stat("/private/preboot/jb/usr", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR ? "/private/preboot/jb" : NULL;
 	if (ok && jb != NULL) {
 		const char *to = "/private/var/jb";
 		int dirs = 0, entries = 0, grafted, users = 0;

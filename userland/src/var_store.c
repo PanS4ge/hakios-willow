@@ -61,6 +61,15 @@
 #define STATE_AT        8566865920LL            /* darwin's block 2091520: the boot state (common/flash/bundlefmt.py) */
 #define BOOTOK_AFTER    60                      /* seconds of a run that make it a good start */
 #define ROOT            "/private/var"
+/*
+ * willow: the package manager's writable prefix (/var/jb leads there; init grafts it from the
+ * read-only jb container at every boot, userland/src/init.c) is a memory filesystem of its own on
+ * the boot volume, where LaunchServices will register an application from and /private/var it will
+ * not. So what Sileo installed went with every reboot. It goes into the same archive now, after
+ * ROOT, under the name JB_NAME, and comes back to JB_ROOT -- over the graft init has just made.
+ */
+#define JB_ROOT         "/private/preboot/jb-rw"
+#define JB_NAME         "willow-jb-rw"
 #define MAX_PATH        1024
 #define MAX_DEPTH       32
 #define MAX_XATTR       (256u << 10)            /* one attribute's value; iOS keeps small ones */
@@ -82,13 +91,24 @@
 static const struct {
 	const char *name;
 	long long slot_bytes;
+	long long store_at;             /* where slot 0 begins */
+	long long state_at;             /* the loader's boot state, 0: none (no boot guard there) */
 } STORES[] = {
-	{ "darwin", 0x80000000LL },
-	{ "system", 0x40000000LL },
+	/*
+	 * willow, iOS alone on the phone: the data partition is ours, and with ufs_write=1 the kernel
+	 * (tools/patch_kernel_store.py) takes writes into it from the loader's write_first on, as on
+	 * darwin: from byte 8365539328. Two slots of 8 GiB from STORE_AT; its ABL boots the image in
+	 * boot, so there is no boot state to keep.
+	 */
+	{ "userdata", 0x200000000LL, STORE_AT, 0 },
+	{ "darwin", 0x80000000LL, STORE_AT, STATE_AT },
+	{ "system", 0x40000000LL, STORE_AT, STATE_AT },
 };
 
 static char store_device[48];           /* /dev/rufs_NAME of the store: pick_store() */
 static long long slot_bytes;            /* what a slot of it holds */
+static long long store_at;              /* where its slot 0 begins */
+static long long state_at;              /* its boot state, 0: none */
 
 /* the directories whose contents are not kept (the directory itself is) */
 static const char *const SKIP[] = {
@@ -152,6 +172,8 @@ pick_store(void)
 		strcpy(store_device + 10, STORES[i].name);
 		if (name[0] ? strcmp(name, STORES[i].name) == 0 : stat(store_device, &st) == 0) {
 			slot_bytes = STORES[i].slot_bytes;
+			store_at = STORES[i].store_at;
+			state_at = STORES[i].state_at;
 			return 1;
 		}
 	}
@@ -313,7 +335,7 @@ static uint64_t entries;
 static off_t
 slot_at(int slot)
 {
-	return STORE_AT + (off_t)slot * slot_bytes;
+	return store_at + (off_t)slot * slot_bytes;
 }
 
 static int
@@ -920,7 +942,22 @@ save(void)
 	memset(links, 0, LINKS * sizeof(*links));
 	skipped_kinds = skipped_big = 0;
 	strcpy(path, ROOT);
-	if (!pack_tree("") || !out_flush(1)) {
+	if (!pack_tree("")) {
+		return 0;
+	}
+	{
+		struct stat st;
+
+		if (stat(JB_ROOT "/procursus", &st) == 0) {
+			/* another filesystem: its inode numbers say nothing about the ones met under ROOT */
+			memset(links, 0, LINKS * sizeof(*links));
+			strcpy(path, JB_ROOT);
+			if (!pack_tree(JB_NAME)) {
+				return 0;
+			}
+		}
+	}
+	if (!out_flush(1)) {
 		return 0;
 	}
 	memset(&h, 0, sizeof(h));
@@ -966,6 +1003,70 @@ save(void)
 /* ---- unpacking ---- */
 
 static uint64_t made_dirs, made_files, made_links, made_bytes, short_files, lost_bytes;
+static uint64_t acls_made, acls_refused;
+
+/*
+ * A file's ACL is the extended attribute com.apple.system.Security, kept as the kernel keeps it:
+ * big-endian. Root may read it, but only a task with an entitlement may set it back by name, so it
+ * goes back through chmod_extended, which wants it in the host's byte order. It matters: iOS's
+ * containermanagerd makes each daemon's container folders mode 000, owned by nobody, and lets the
+ * daemon in through an ACL. Without it, mobileactivationd ("Failed to create data ark.") and Safari
+ * lose their own data at the next boot.
+ */
+#define SECURITY_XATTR          "com.apple.system.Security"
+#define SYS_CHMOD_EXTENDED      282
+#define FILESEC_MAGIC           0x012cc16du
+#define FILESEC_NOACL           0xffffffffu
+#define FILESEC_HEAD            44u     /* magic, owner and group GUIDs, entry count, ACL flags */
+#define FILESEC_ACE             24u     /* the GUID it applies to, flags, rights */
+#define UID_UNCHANGED           0xffffff9bL     /* KAUTH_UID_NONE and KAUTH_GID_NONE */
+
+static uint32_t
+from_big(const uint8_t *at)
+{
+	return (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3];
+}
+
+static void
+to_host(uint8_t *at)
+{
+	uint32_t v = from_big(at);
+
+	memcpy(at, &v, sizeof(v));
+}
+
+static void
+restore_acl(uint8_t *value, uint32_t vlen)
+{
+	uint32_t count;
+
+	if (vlen < FILESEC_HEAD || from_big(value) != FILESEC_MAGIC) {
+		acls_refused++;
+		return;
+	}
+	count = from_big(value + 36);
+	if (count == FILESEC_NOACL) {
+		return;                 /* an owner, no ACL: nothing that keeps anyone out */
+	}
+	if (count > 128 || FILESEC_HEAD + count * FILESEC_ACE > vlen) {
+		acls_refused++;
+		return;
+	}
+	to_host(value);
+	to_host(value + 36);
+	to_host(value + 40);
+	for (uint32_t i = 0; i < count; i++) {
+		to_host(value + FILESEC_HEAD + i * FILESEC_ACE + 16);
+		to_host(value + FILESEC_HEAD + i * FILESEC_ACE + 20);
+	}
+	if (mini_syscall(SYS_CHMOD_EXTENDED, (long)path, UID_UNCHANGED, UID_UNCHANGED, -1L, (long)value, 0) < 0) {
+		if (acls_refused++ == 0) {
+			printf("var_store: the ACL of %s cannot be put back: %s\n", path, strerror(errno));
+		}
+		return;
+	}
+	acls_made++;
+}
 /*
  * A belt, after the braces: the memory filesystem no longer answers ENOSPC for want of a page
  * (bsd/miscfs/ramfs, ramfs_grow_slots now takes an array found without the mount lock), so a short
@@ -977,10 +1078,14 @@ static uint64_t made_dirs, made_files, made_links, made_bytes, short_files, lost
 #define RETRY_MS        2000
 static uint64_t retry_ms_left = RETRY_MS;
 
+static int jb_there = -1;                 /* JB_ROOT holds the grafted prefix: unpacked there */
+
 static int
 whole_path(const char *relative, uint32_t len)
 {
-	if (len == 0 || len >= MAX_PATH - sizeof(ROOT) - 1 || relative[0] == '/') {
+	size_t jb = sizeof(JB_NAME) - 1;
+
+	if (len == 0 || len >= MAX_PATH - sizeof(JB_ROOT) - 1 || relative[0] == '/') {
 		return 0;
 	}
 	for (uint32_t i = 0; i + 1 < len; i++) {
@@ -988,6 +1093,20 @@ whole_path(const char *relative, uint32_t len)
 		    (i == 0 || relative[i - 1] == '/') && (i + 2 == len || relative[i + 2] == '/')) {
 			return 0;       /* nothing of this archive is unpacked outside ROOT */
 		}
+	}
+	if (len >= jb && memcmp(relative, JB_NAME, jb) == 0 && (len == jb || relative[jb] == '/')) {
+		if (jb_there < 0) {
+			struct stat st;
+
+			jb_there = stat(JB_ROOT "/procursus", &st) == 0;
+		}
+		if (!jb_there) {
+			return 0;
+		}
+		strcpy(path, JB_ROOT);
+		memcpy(path + sizeof(JB_ROOT) - 1, relative + jb, len - jb);
+		path[sizeof(JB_ROOT) - 1 + len - jb] = 0;
+		return 1;
 	}
 	strcpy(path, ROOT);
 	path[sizeof(ROOT) - 1] = '/';
@@ -1042,7 +1161,13 @@ unpack_one(int make)
 				made_dirs++;
 			}
 			break;
-		case ENT_FILE:
+		case ENT_FILE: {
+			struct stat was;
+
+			/* a link there (the prefix's graft, into its read-only image) is replaced, not followed */
+			if (lstat(path, &was) == 0 && (was.st_mode & S_IFMT) == S_IFLNK) {
+				unlink(path);
+			}
 			out_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, (int)e.mode);
 			if (out_fd < 0) {
 				printf("var_store: %s cannot be made: %s\n", path, strerror(errno));
@@ -1050,6 +1175,7 @@ unpack_one(int make)
 				made_files++;
 			}
 			break;
+		}
 		default:
 			break;
 		}
@@ -1073,7 +1199,11 @@ unpack_one(int make)
 		}
 		name[namelen] = 0;
 		if (make && e.kind != ENT_HARDLINK) {
-			setxattr(path, name, value, vlen, 0, XATTR_NOFOLLOW);
+			if (strcmp(name, SECURITY_XATTR) == 0) {
+				restore_acl(value, vlen);
+			} else {
+				setxattr(path, name, value, vlen, 0, XATTR_NOFOLLOW);
+			}
 		}
 	}
 	if (!ok) {
@@ -1266,6 +1396,10 @@ load(void)
 	printf("var_store: %llu directories, %llu files (%llu bytes), %llu links back in /private/var\n",
 	    (unsigned long long)made_dirs, (unsigned long long)made_files, (unsigned long long)made_bytes,
 	    (unsigned long long)made_links);
+	if (acls_made != 0 || acls_refused != 0) {
+		printf("var_store: %llu ACLs back on their files, %llu could not be\n",
+		    (unsigned long long)acls_made, (unsigned long long)acls_refused);
+	}
 	if (short_files != 0) {
 		printf("var_store: %llu files did not fit: %llu bytes of them are not there\n",
 		    (unsigned long long)short_files, (unsigned long long)lost_bytes);
@@ -1366,12 +1500,15 @@ bootok(void)
 	struct boot_state st;
 	int ok;
 
+	if (state_at == 0) {
+		return 1;               /* this store has no boot state beside it */
+	}
 	fd = open(store_device, O_RDWR, 0);
 	if (fd < 0) {
 		printf("var_store: bootok: %s: %s\n", store_device, strerror(errno));
 		return 0;
 	}
-	ok = device_read(STATE_AT, block, BLOCK);
+	ok = device_read(state_at, block, BLOCK);
 	memcpy(&st, block, sizeof(st));
 	if (!ok || memcmp(st.magic, "HKSTATE1", 8) != 0 || fnv64(&st, 48) != st.sum) {
 		printf("var_store: bootok: no boot state (not started from darwin): nothing to say\n");
@@ -1392,7 +1529,7 @@ bootok(void)
 	}
 	st.sum = fnv64(&st, 48);
 	memcpy(block, &st, sizeof(st));
-	ok = claim() && device_write(STATE_AT, block, BLOCK);
+	ok = claim() && device_write(state_at, block, BLOCK);
 	release();
 	close(fd);
 	fd = -1;
@@ -1401,6 +1538,34 @@ bootok(void)
 		    (unsigned long long)st.boots);
 	}
 	return ok;
+}
+
+/*
+ * launchd's shutdown ("slide to power off", restart): it sends every job SIGTERM, and kills what is
+ * still there when the job's ExitTimeOut (com.redwood.varstore.plist) has run out. The kernel then asks
+ * for the save at the end of the run -- with this watcher long gone, so nobody would answer. So the
+ * watcher keeps SIGTERM blocked and looks for it pending every round: then it saves, tells the kernel
+ * the save is done (it does not wait for one again), and ends. No handler: libmini has no trampoline.
+ */
+#define SYS_sigprocmask_    48
+#define SYS_sigpending_     52
+#define SIG_BLOCK_          1
+#define SIGTERM_BIT         (1u << (15 - 1))
+
+static void
+block_sigterm(void)
+{
+	uint32_t set = SIGTERM_BIT, old = 0;
+
+	(void)mini_syscall(SYS_sigprocmask_, SIG_BLOCK_, (long)&set, (long)&old, 0, 0, 0);
+}
+
+static int
+sigterm_pending(void)
+{
+	uint32_t pending = 0;
+
+	return mini_syscall(SYS_sigpending_, (long)&pending, 0, 0, 0, 0, 0) == 0 && (pending & SIGTERM_BIT) != 0;
 }
 
 static int
@@ -1421,6 +1586,7 @@ watch(int seconds)
 		printf("var_store: this kernel does not keep the data volume (%s)\n", strerror(errno));
 		return 0;
 	}
+	block_sigterm();
 	printf("var_store: watching: the volume is saved when the run ends%s\n",
 	    seconds > 0 ? ", and in between" : "");
 	{
@@ -1440,6 +1606,10 @@ watch(int seconds)
 		}
 
 		if (sysctl_int("kern.redwood.var_save", &state) == 0 && state == VAR_SAVE_WANTED) {
+			asked = 1;
+		}
+		if (!asked && sigterm_pending()) {
+			printf("var_store: the system is shutting down: saving before going\n");
 			asked = 1;
 		}
 		gettimeofday(&tv, NULL);

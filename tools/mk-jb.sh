@@ -77,6 +77,8 @@ mkdir -p "$TMP/control" && tar -C "$TMP/control" -xf "$TMP"/control.tar.* 2>/dev
 # and dlopens the tweak; src/init.c (etc/inject.conf) inserts it into SpringBoard, Preferences and the
 # apps. Tweaks link /var/jb/usr/lib/lib{substrate,hooker}.dylib and CydiaSubstrate.framework, all
 # ElleKit.
+# ELLEKIT=none leaves it out (no tweaks then; Sileo itself does not need it)
+if [ "${ELLEKIT-}" != none ]; then
 EK=ellekit_${ELLEKIT:-0.4.5}_iphoneos-arm64.deb
 get "https://ellekit.space/pool/$EK" "$EK"
 EKTMP=$(mktemp -d); trap 'rm -rf "$TMP" "$EKTMP"' EXIT
@@ -97,6 +99,7 @@ ln -s /var/jb/usr/lib/TweakInject "$OUT/root/var/jb/Library/MobileSubstrate/Dyna
 	echo "Status: install ok installed"
 	echo
 } >> "$OUT/root/var/jb/Library/dpkg/status"
+fi
 
 # Newer versions of what the bootstrap carries, and anything else worth having before the first boot:
 # the bootstrap is a snapshot, and some of it is older than the repository (debianutils, launchctl).

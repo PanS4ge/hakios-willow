@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.redwood.rcon</string>
+	<!-- the console over the USB cable (src/rcon.c): en0 169.254.20.20, TCP 2323; with usb=9 among the
+	     kernel's arguments. The client is willow-hackios/tools/willow.py -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/rcon</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

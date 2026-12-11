@@ -10,6 +10,10 @@
 !/prebuilt/
 !/tools/
 !/docs/
+# willow: the image builders (not concat_system.py, which is from before 16.5)
+!/build_root_apfs.py
+!/assemble_system.py
+!/build_flash_system.py
 
 __pycache__/
 *~
