@@ -1,6 +1,6 @@
-Built 2026-12-11 from this tree (willow: kernel and loader of run 1019; the willow UEFI and BootShim as flashed).
+Built 2026-12-11 from this tree (willow: kernel with the CPU governor of 11.12, loader of run 1019; the willow UEFI and BootShim as flashed).
 
-3e541899a6252bb9a85f9ce3d5e0ebac0176043ad1537746fb5557fc129cda21  prebuilt/mach.development.bcm2837
+da59b8e13354c2c76381b305b7fb2eac7f8275eb7589417990c34055e580dac9  prebuilt/mach.development.bcm2837
 43f9c53938c4ed103ff1633666da7b01712ee5c46307ff18af4377ddffbf168c  prebuilt/loader.efi
 c25b95de00e4b2dffa5e1ede1810ff80e29b61f6cc39dc1ae2286620902acd20  prebuilt/uefi/BootShim.bin
 d1c0c4a33fb10cda3e034b09e082fdd8fd68465405c883143f21286972ac21ec  prebuilt/uefi/SILICIUM_UEFI.fd

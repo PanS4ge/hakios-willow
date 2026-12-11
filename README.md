@@ -20,7 +20,7 @@ fork of. You do not need them.
 | Boot from flash | ✅ | Mu-Silicium UEFI on `boot` → this port's loader on `/cache` → XNU; about 30 s from the menu to iOS |
 | Boot menu | ✅ | iOS, iOS sharp (3×), verbose, restart, OrangeFox, fastboot, power off, language (English/Polish); volume keys + power |
 | iOS 16.5 | ✅ | home screen, lock screen, Settings, Safari, the built-in apps |
-| CPU | ✅ | all 8 cores: Silver 1.8 GHz, Gold 2.0 GHz (OSM); the missing LSE atomics are emulated |
+| CPU | ✅ | all 8 cores, the speed by load (OSM): up to Silver 1.8 GHz / Gold 2.0 GHz on a charger, 1.4 GHz on battery, down to 288 MHz with the screen off; the missing LSE atomics are emulated |
 | Storage | ✅ | eMMC, through the loader |
 | Apps and settings kept | ✅ | `/var` lives in RAM, is restored from flash at boot and saved every 10 minutes and at power-off |
 | Display | ✅ | 1080×2340, NT36672A, scale 2 by default |

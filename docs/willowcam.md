@@ -1,4 +1,4 @@
-# WillowCam: aparat na willow (start 11.12, dokończenie w środę)
+# WillowCam: aparat na willow
 
 Cel i kolejność kroków: `PLAN-willow-reszta.md`, punkt 8, akapit „Kamera – projekt”. W skrócie:
 jądro → surowe klatki → `willowcamd` → aplikacja WillowCam (TrollStore) → przekierowanie
@@ -52,6 +52,15 @@ Kod Linuksa jest na GPL, więc piszemy własny kod według opisu rejestrów, bez
 - `cam_mclk`: GPIO 34, 35, 36 funkcja 1; GPIO 44 funkcja 7;
 - `cci_i2c`: GPIO 37–40 funkcja 1;
 - reset, VANA, VDIG, VAF i custom to zwykłe wyjścia GPIO (funkcja 0).
+
+## Krok 0: pierwszy odczyt (11.12)  ← ZROBIONE
+
+`sysctl -w kern.redwood.willow_cam_look=1` (jądro, `redwood_battery.c`): tylko odczyt rejestrów GCC,
+bez dotykania samego bloku kamer (przy wyłączonych zegarach jego odczyt mógłby zawiesić magistralę).
+Wynik: GDSC camss_top = 0x00222001 (SW_COLLAPSE, wyłączony), wszystkie gałęzie (camss_top_ahb,
+cci_ahb, camss_cci, mclk0–3, csiphy0, csid0) = 0x80000000 (CLK_OFF), RCG CCI i MCLK0/1 wyłączone
+(ROOT_OFF), konfiguracje 0x00100000. Czyli: offsety z gcc-sm6125.c pasują (wartości są typowe dla
+resetu, nie 0 i nie śmieci), a UEFI niczego w kamerach nie włączył. Krok 1 zaczyna od zera.
 
 ## Krok 1: przepis
 

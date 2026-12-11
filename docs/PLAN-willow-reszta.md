@@ -205,6 +205,20 @@ Ustalenia z 11.12 rano (run 98–99), wcześniejsze:
   minuty po starcie i potem milkną → nic nie wyłączałem, nie ma czego (wyłączanie usług ryzykuje
   bardziej niż daje). Wtyczka audio (pkt 4): w krótkim pomiarze po jej dodaniu mediaserverd
   nie był w czołówce (<0,2 s na 10 s) – do potwierdzenia dłuższym pomiarem.
+- 11.12 (po runie 1021): **prędkość rdzeni wg obciążenia** (`redwood_osm.c`, wątek „willow: the
+  cores' speed”). Dotąd Silver stał na 1804 MHz, a Gold na 2016 MHz cały czas, także przy zablokowanym
+  telefonie. Teraz, 90 s po starcie, co 100 ms (ekran zgaszony: 500 ms) patrzy na najbardziej zajęty
+  rdzeń (`processor_cpu_load_info`) i ustawia wiersz OSM obu klastrów (napięcie OSM dobiera sam):
+  ≥60% → od razu limit; ≤30% przez 300 ms → wiersz niżej (przy zgaszonym ekranie od razu).
+  Limity: ładowarka i ekran włączony → 1804/2016 MHz; bateria i ekran włączony → 1420 MHz
+  (`kern.redwood.willow_cpu_battery_mhz`); ekran zgaszony → 1017 MHz (`willow_cpu_dark_mhz`).
+  Dolna granica: Silver 614 MHz przy włączonym ekranie, 288 MHz przy zgaszonym; Gold co najmniej 652
+  MHz (wiersz 0 to jego źródło GPLL0). `kern.redwood.willow_cpu`: 0 wg obciążenia, 1 zawsze max
+  (jak dawniej), 2 zawsze limit baterii. Odczyt: `willow_cpu_mhz`, `willow_cpu_gold_mhz`,
+  `willow_cpu_busy`, `willow_cpu_changes`. Sprawdzone: w spoczynku 614/652 MHz; przy przesunięciu
+  ekranu domowego 1804/2016 MHz po 200 ms, trzyma się przez animację, potem schodzi co 300 ms; po
+  zgaszeniu ekranu 1017 → 288 MHz w ~3 s. Prądu jeszcze nie mierzyłem (telefon wisiał na USB):
+  do zrobienia na baterii, `kern.redwood.battery_*` przed i po.
 
 ## 6. Sileo: pakiety po restarcie i instalator IPA  ← ZROBIONE (11.12, runy 1006–1008)
 
