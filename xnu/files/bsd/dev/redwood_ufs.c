@@ -53,6 +53,7 @@
 #include <sys/uio.h>
 #include <sys/redwood_input.h>
 #include <libkern/crc.h>
+#include <console/video_console.h>
 #include <vm/memory_types.h>
 #include "redwood_ufshc.h"
 
@@ -92,6 +93,12 @@ static const struct ufs_store {
 	 * filesystem iOS's data lives in. Its block device writes, so it can be mounted for writing.
 	 */
 	{ "userdata", 31031296, 91111391, 512, 0, true },
+	/*
+	 * willow, as this phone has it now: userdata (LBA 19496960..244285406 in its current GPT) as
+	 * the store of /private/var with ufs_write=1 -- var_store's slots at 8 and 16 GiB, past the
+	 * same first byte as on the system partition (xnuloader's willow_var_store).
+	 */
+	{ "userdata", 19496960, 224788447, 512, UFS_WRITE_FIRST, false },
 };
 static uint64_t ufs_write_first = UFS_WRITE_FIRST;      /* the store's of this run, in blocks of 4096 */
 static bool ufs_write_fs;                               /* the store of this run is the data store */
@@ -273,6 +280,89 @@ ufs_sysctl_var_save(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 SYSCTL_PROC(_kern_redwood, OID_AUTO, var_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     ufs_sysctl_var_save, "I", "the data volume's saver: 1 registers, 2 is the kernel asking, 3 is done");
 
+/*
+ * Where the next restart goes: 0 the usual (iOS again), 3 recovery -- rcon's "reboot recovery", so
+ * that the computer flashes the next image from there and nobody has to hold buttons. Read by
+ * redwood_reboot_to_loader() (osfmk/arm64/loader_return.c); the loader sets the PMIC's reason.
+ */
+int redwood_reboot_to;
+SYSCTL_INT(_kern_redwood, OID_AUTO, reboot_to, CTLFLAG_RW | CTLFLAG_LOCKED, &redwood_reboot_to, 0,
+    "where the next restart goes: 0 iOS, 3 recovery");
+
+/* writing 1 (off), 2 (restart) or 3 (into recovery): the loader does it at once, no shutdown (loader_return.c) */
+extern void redwood_reset_now(int what);
+
+static int
+ufs_sysctl_reset_now(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int what = 0, error = sysctl_handle_int(oidp, &what, 0, req);
+
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (what < 1 || what > 3) {
+		return EINVAL;
+	}
+	redwood_reset_now(what);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_redwood, OID_AUTO, reset_now, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    ufs_sysctl_reset_now, "I", "1 power off, 2 restart, 3 restart into recovery: at once, by the loader, no shutdown");
+
+/*
+ * What the panel shows, for the computer (rcon's "screen", tools/willow.py screenshot): 16 bytes
+ * "RWSC", width, height, bytes a row (little endian), then the rows as the panel has them (32-bit
+ * pixels). The panel's memory is read a word at a time into a row of ours: it may be mapped as a
+ * device's, where copyout()'s unaligned and paired loads would fault.
+ */
+extern struct vc_info vinfo;
+
+static int
+ufs_sysctl_screen(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t head[4] = { 0x43535752 /* "RWSC" */, vinfo.v_width, vinfo.v_height, vinfo.v_rowbytes };
+	uint32_t *row;
+	int error;
+
+	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32 || vinfo.v_rowbytes == 0 || vinfo.v_rowbytes > 65536) {
+		return ENODEV;
+	}
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, sizeof(head) + (size_t)vinfo.v_rowbytes * vinfo.v_height);
+	}
+	if ((error = SYSCTL_OUT(req, head, sizeof(head))) != 0) {
+		return error;
+	}
+	row = kalloc_data(vinfo.v_rowbytes, Z_WAITOK);
+	if (row == NULL) {
+		return ENOMEM;
+	}
+	for (uint32_t y = 0; y < vinfo.v_height && error == 0; y++) {
+		volatile const uint32_t *from = (volatile const uint32_t *)(vinfo.v_baseaddr + (uintptr_t)y * vinfo.v_rowbytes);
+
+		/*
+		 * The GPU writes the panel behind this CPU's caches: what they hold of the row is let go
+		 * (cleaned too, should the CPU's own drawing have left it dirty) before it is read. (Not a
+		 * second, uncached mapping: the panel is RAM the kernel has, and run 60 hung on ml_io_map.)
+		 */
+		for (uintptr_t line = (uintptr_t)from & ~(uintptr_t)63; line < (uintptr_t)from + vinfo.v_rowbytes; line += 64) {
+			__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+
+		for (uint32_t x = 0; x < vinfo.v_rowbytes / 4; x++) {
+			row[x] = from[x];
+		}
+		error = SYSCTL_OUT(req, row, vinfo.v_rowbytes);
+	}
+	kfree_data(row, vinfo.v_rowbytes);
+	return error;
+}
+
+SYSCTL_PROC(_kern_redwood, OID_AUTO, screen, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    ufs_sysctl_screen, "S", "what the panel shows: \"RWSC\", width, height, bytes a row, then the rows");
+
 /* The claim on the store: 1 takes it, 0 gives it back; reading says which process holds it. */
 static int
 ufs_sysctl_var_busy(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -387,6 +477,7 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	__asm__ volatile ("dmb sy" ::: "memory");
 	ufs_page->ask.request = seq;
 	__asm__ volatile ("dmb sy" ::: "memory");
+	__asm__ volatile ("sev" ::: "memory");         /* core 0 may be waiting in WFE (the loader's core0_wfe=1) */
 
 	started = mach_absolute_time();
 	while (ufs_page->answer.answered != seq) {

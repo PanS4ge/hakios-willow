@@ -403,9 +403,17 @@ rpm_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
+	/*
+	 * The memory bus (BIMC: the DDR's clock, in kHz). 400 MHz was enough to show that the RPM
+	 * answers; the phone's LPDDR4X goes to 1804 MHz (the device tree's ddr4-bw-opp-table: 200 to
+	 * 1804), and at 400 every frame the GPU copies or draws waits on memory. Boot-arg ddr_khz=N.
+	 */
+	uint32_t ddr_khz = 1804800;
+
+	PE_parse_boot_argn("ddr_khz", &ddr_khz, sizeof(ddr_khz));
 	printf("rpm: step 2: the memory bus\n");
 	ipc = ml_io_map(IPC_PHYS, 0x1000);
-	if (!rpm_ask("the memory bus (bimc)", TYPE_MEM_CLK, 0, 400000)) {
+	if (!rpm_ask("the memory bus (bimc)", TYPE_MEM_CLK, 0, ddr_khz)) {
 		goto out;
 	}
 	fifo_say(&tx);

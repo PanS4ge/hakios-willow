@@ -1,0 +1,59 @@
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2144,6 +2144,22 @@
+ 	}
+ }
+ 
++/*
++ * willow: the Gold cores are Cortex-A73s, and an A73 can read CNTVCT_EL0 wrong while its low 32 bits
++ * roll over (ARM erratum 858921): the high half already one up, the low one not yet down -- a time
++ * 2^32 ticks (223.7 s) in the future, and recount.c asserted on it (Run 41, 895 s in). As Linux
++ * does (arm64_858921_read_cntvct_el0): read twice; when bit 32 differs, a rollover came between
++ * the two and the first is the right one.
++ */
++static inline uint64_t
++erratum_858921_cntvct(void)
++{
++	uint64_t old = __builtin_arm_rsr64("CNTVCT_EL0");
++	uint64_t new = __builtin_arm_rsr64("CNTVCT_EL0");
++
++	return ((old ^ new) >> 32) & 1 ? old : new;
++}
++
+ /**
+  * Reads from a non-speculative view of the timebase.  If no such view exists on
+  * this CPU, then an ISB is used to prevent speculation instead.
+@@ -2162,7 +2178,7 @@
+ 	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
+ 	// to other instructions executed on the same processor."
+ 	__builtin_arm_isb(ISB_SY);
+-	return __builtin_arm_rsr64("CNTVCT_EL0");
++	return erratum_858921_cntvct();
+ #endif
+ }
+ 
+@@ -2234,7 +2250,7 @@
+ 	do {
+ 		timebase = getCpuDatap()->cpu_base_timebase;
+ 		os_compiler_barrier();
+-		clock = __builtin_arm_rsr64("CNTVCT_EL0");
++		clock = erratum_858921_cntvct();
+ 
+ 		os_compiler_barrier();
+ 	} while (getCpuDatap()->cpu_base_timebase != timebase);
+--- a/osfmk/kern/task_policy.c
++++ b/osfmk/kern/task_policy.c
+@@ -2797,7 +2797,12 @@
+ 			 */
+ 
+ 			if (percentage == PROC_POLICY_CPUMON_DISABLE) {
+-				if (cpumon_entitled) {
++				/*
++				 * willow: this kernel checks no code signatures, so nobody has the entitlement;
++				 * lsd asks to drop the monitor while it builds its database, is refused, and
++				 * is then caught "burning CPU" by it. Any process may turn its monitor off.
++				 */
++				if (cpumon_entitled || TRUE) {
+ 					/* 25095698 - task_disable_cpumon() should be reliable */
+ 					task_disable_cpumon(task);
+ 					return 0;

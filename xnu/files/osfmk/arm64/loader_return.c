@@ -198,6 +198,8 @@ struct loader_live {
 	volatile uint64_t stop;         /* the loader's to write: the host has asked for the run to end */
 	uint64_t magic2;                /* "XNULIVE2": what follows is there (a loader may meet an older kernel) */
 	const uint64_t *sound;          /* loader_sound: the same for a recording of the sound */
+	uint64_t magic3;                /* "XNULIVE3": what follows is there */
+	volatile uint64_t halt;         /* ours to write: 1 iOS asks to power off, 2 to restart (redwood_halt_restart) */
 };
 
 /*
@@ -213,6 +215,7 @@ struct loader_live loader_live = {
 	.log_wrapped = &loader_log_wrapped, .log_head = LOADER_LOG_HEAD, .log_ring = LOADER_LOG_RING,
 	.recording = loader_recording,
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
+	.magic3 = 0x334556494c554e58ULL,
 };
 
 /* Valid from the first instruction of C code: does not depend on gVirtBase/gPhysBase being set up. */
@@ -500,6 +503,109 @@ loader_stop_poll_init(void)
 	loader_stop_poll(NULL, NULL);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
+
+/*
+ * iOS's "slide to power off" and restart: launchd stops every process, then calls reboot(2) --
+ * RB_HALT for off, 0 for restart. XNU's reboot_kernel() would then tell the drivers (IOKit's
+ * shutdown notification, which waited for ever here: none of this port's drivers answers it),
+ * sync and unmount, and end in PEHaltRestart() -- which no driver of this platform takes either.
+ * So reboot_kernel() calls redwood_reboot_to_loader() first (bsd/kern/kern_shutdown.c, willow-
+ * local.patch): with nothing left running and the data volume still mounted, that is saved into
+ * the flash, the run ends the way the host's "stop" ends it, and loader_live.halt says why: the
+ * loader then switches the phone off, or resets it (xnuloader, kernel_halt_request). Returns only
+ * if no loader is listening; then the ordinary path goes on.
+ */
+#define REDWOOD_HALT_OFF        1
+#define REDWOOD_HALT_RESTART    2
+#define REDWOOD_HALT_RECOVERY   3       /* restart into recovery (OrangeFox): the loader sets the PMIC's reboot reason */
+
+/* Where the next restart goes: 0 the usual (iOS again), 3 recovery (sysctl kern.redwood.reboot_to, bsd/dev/redwood_ufs.c) */
+extern int redwood_reboot_to;
+
+static void
+redwood_halt_to_loader(uint64_t halt, bool save_var)
+{
+	const char *banner = halt == REDWOOD_HALT_OFF ? "\n--- iOS asks to power off: back to the loader ---\n" :
+	    halt == REDWOOD_HALT_RECOVERY ? "\n--- iOS asks to restart into recovery: back to the loader ---\n" :
+	    "\n--- iOS asks to restart: back to the loader ---\n";
+
+	for (const char *c = banner; *c; c++) {
+		loader_log_putc(*c);
+	}
+	loader_live.halt = halt;
+	if (save_var) {
+		redwood_var_save_on_return();
+	}
+	redwood_adreno_stop();
+	redwood_wifi_stop();
+	redwood_adsp_stop();
+	loader_return();
+	loader_live.halt = 0;
+}
+
+void redwood_reboot_to_loader(int howto);
+
+void
+redwood_reboot_to_loader(int howto)
+{
+	/* <sys/reboot.h>: RB_HALT 0x8 is off, the rest a restart; a panic is not ours (userspace reboots are usrctl()) */
+	if (howto & 0x800 /* RB_PANIC */) {
+		return;
+	}
+	uint64_t halt = (howto & 0x8) ? REDWOOD_HALT_OFF :
+	    redwood_reboot_to == REDWOOD_HALT_RECOVERY ? REDWOOD_HALT_RECOVERY : REDWOOD_HALT_RESTART;
+
+	/*
+	 * Into recovery is the computer's round trip (rcon's "reboot recovery", reboot(2) straight from a
+	 * running system): no save of /var on the way, the periodic one has it. Run 53 asked var_store for
+	 * one from inside reboot_kernel() with every program still running, and the kernel never came
+	 * back -- the phone stayed in iOS until held off.
+	 */
+	redwood_halt_to_loader(halt, halt != REDWOOD_HALT_RECOVERY);
+}
+
+/*
+ * A restart now, without the shutdown (kern.redwood.reset_now, rcon's "reboot recovery"): the
+ * shutdown is where run 53 and run 59 stayed for good, and willow has no watchdog to end that. The
+ * loader, which looks at loader_live.halt as it watches, sees REDWOOD_RESET_NOW | what there, takes
+ * the storage back, writes this kernel's log and resets the phone (what: 1 off, 2 restart, 3 into
+ * recovery). /var keeps its last periodic save (var_save_ms).
+ */
+#define REDWOOD_RESET_NOW       0x5253000000000000ull   /* "RS" */
+
+void redwood_reset_now(int what);
+
+void
+redwood_reset_now(int what)
+{
+	printf("redwood: the loader is asked to %s now, without a shutdown\n",
+	    what == REDWOOD_HALT_OFF ? "power the phone off" : what == REDWOOD_HALT_RECOVERY ? "restart into recovery" : "restart");
+	loader_live.halt = REDWOOD_RESET_NOW | (uint64_t)what;
+	__asm__ volatile ("dsb sy\n\tdc civac, %0\n\tdsb sy" : : "r" ((uintptr_t)&loader_live.halt) : "memory");
+}
+
+/* Should anything reach PEHaltRestart() still: the same, but the volumes are gone by then -- nothing to save. */
+extern int (*PE_halt_restart)(unsigned int type);
+
+static int
+redwood_halt_restart(unsigned int type)
+{
+	if (type != 0 /* kPEHaltCPU */ && type != 1 /* kPERestartCPU */) {
+		return -1;
+	}
+	redwood_halt_to_loader(type == 0 ? REDWOOD_HALT_OFF : REDWOOD_HALT_RESTART, false);
+	return -1;
+}
+
+__startup_func
+static void
+redwood_halt_restart_init(void)
+{
+	if (PE_halt_restart == NULL) {
+		PE_halt_restart = redwood_halt_restart;
+	}
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, redwood_halt_restart_init);
 
 /*
  * boot-arg hv_wdt_pet=1: the loader has armed the Qualcomm hypervisor's

@@ -322,6 +322,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 #define BLIT_SWAP_WZYX          (1u << 10)
 #define BLIT_CNTL_COPY_8888     (BLIT_FORMAT_8888 << 8 | 0xfu << 20 | 0x10u << 24)     /* all channels, R2D_UNORM8 */
 #define BLIT_SRC_INFO           (BLIT_FORMAT_8888 | BLIT_SWAP_WZYX | 1u << 20 | 1u << 22)     /* UNK20, UNK22 as Mesa */
+#define BLIT_SRC_FILTER         (1u << 16)      /* bilinear, where the picture is scaled (turnip's r2d_src) */
 #define BLIT_DST_INFO           (BLIT_FORMAT_8888 | BLIT_SWAP_WZYX)
 #define BLIT_ECO_A610           0x04100000u
 #define BLIT_CCU_BYPASS_A610    ((0x10000u >> 12 << 23) | 1)    /* redwood_a610.c: A610_CCU_CNTL_BYPASS, no GMEM fast clear */
@@ -443,14 +444,20 @@ blitSurface(MiniIOSurface * s)
 
 bool
 RedwoodGPUBlitToPanel(MiniIOSurface * s, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, uint32_t dx, uint32_t dy,
-    uint64_t panelPhys, uint32_t rowBytes, uint32_t panelHeight)
+    uint32_t dw, uint32_t dh, bool filter, uint64_t panelPhys, uint32_t rowBytes, uint32_t panelHeight)
 {
 	uint32_t * words, n = 0, fence;
 	uint64_t source, srcRow = s->info.bytesPerRow, address;
-	bool done;
+	bool done, scaled = dw != w || dh != h;
 
-	if (gGPULock == NULL || h == 0 || w == 0 || (2 * srcRow) % 64 != 0 || (2 * rowBytes) % 64 != 0 ||
-	    s->info.bytesPerElement != 4 || w + 16 > 0x4000 || h > 2 * 0x4000) {
+	/*
+	 * Scaled, the picture is read row after row (its rows of a pitch the engine takes: 64 bytes, as
+	 * the window server's surfaces have) and filtered from the rows around; only the panel's rows go
+	 * even and odd. Not scaled, both go so, as before.
+	 */
+	if (gGPULock == NULL || h == 0 || w == 0 || dw == 0 || dh == 0 || (2 * srcRow) % 64 != 0 ||
+	    (scaled && srcRow % 64 != 0) || (2 * rowBytes) % 64 != 0 || s->info.bytesPerElement != 4 ||
+	    w + 16 > 0x4000 || dw + 16 > 0x4000 || h > 2 * 0x4000 || dh > 2 * 0x4000 || (scaled && h + 1 > 0x7fff)) {
 		return false;
 	}
 	IOLockLock(gGPULock);
@@ -499,32 +506,46 @@ RedwoodGPUBlitToPanel(MiniIOSurface * s, uint32_t sx, uint32_t sy, uint32_t w, u
 	blitRegister(words, &n, 0x8400, BLIT_CNTL_COPY_8888);          /* GRAS_2D_BLIT_CNTL */
 	blitRegister(words, &n, 0xacc0, 1 | BLIT_FORMAT_8888 << 3 | 0xfu << 12);       /* SP_2D_DST_FORMAT */
 	blitRegister(words, &n, 0x8c01, 0);                             /* RB_2D_UNKNOWN_8C01 */
-	for (uint32_t parity = 0; parity < 2 && parity < h; parity++) {
-		uint64_t from = source + (uint64_t) (sy + parity) * srcRow + (uint64_t) sx * 4;
+	for (uint32_t parity = 0; parity < 2 && parity < dh; parity++) {
+		uint64_t from = source + (uint64_t) (sy + (scaled ? 0 : parity)) * srcRow + (uint64_t) sx * 4;
 		uint64_t to = address + (uint64_t) (dy + parity) * rowBytes + (uint64_t) dx * 4;
-		uint32_t sshift = (uint32_t) (from & 63) / 4, dshift = (uint32_t) (to & 63) / 4, rows = (h - parity + 1) / 2;
+		uint32_t sshift = (uint32_t) (from & 63) / 4, dshift = (uint32_t) (to & 63) / 4, rows = (dh - parity + 1) / 2;
+		uint32_t top = 0, bottom = rows - 1, srcRows = rows, pitch = (uint32_t) (2 * srcRow);
 
 		if ((from & 3) || (to & 3)) {
 			IOLockUnlock(gGPULock);
 			return false;
 		}
+		if (scaled) {
+			/*
+			 * The panel's rows of this parity, every other one, from all the picture's: the picture's
+			 * row for the panel's row y is (y + 1/2) h / dh, so its rows here begin parity h / dh down
+			 * and go two h / dh at a time -- whole rows only, which puts every row of the panel the same
+			 * half a row of the picture lower. The odd ones end a row past the picture: the engine reads
+			 * no further than its size (SP_PS_2D_SRC_SIZE), the last row again.
+			 */
+			top = parity * h / dh;
+			bottom = top + (uint32_t) (((uint64_t) 2 * h * rows + dh / 2) / dh) - 1;
+			srcRows = h;
+			pitch = (uint32_t) srcRow;
+		}
 		from &= ~63ull;
 		to &= ~63ull;
-		blitRegister(words, &n, 0xb4c0, BLIT_SRC_INFO);                         /* SP_PS_2D_SRC_INFO */
-		blitRegister(words, &n, 0xb4c1, (sshift + w) | rows << 15);             /* SP_PS_2D_SRC_SIZE */
+		blitRegister(words, &n, 0xb4c0, BLIT_SRC_INFO | (scaled && filter ? BLIT_SRC_FILTER : 0)); /* SP_PS_2D_SRC_INFO */
+		blitRegister(words, &n, 0xb4c1, (sshift + w) | srcRows << 15);          /* SP_PS_2D_SRC_SIZE */
 		blitRegister(words, &n, 0xb4c2, (uint32_t) from);                       /* SP_PS_2D_SRC */
 		blitRegister(words, &n, 0xb4c3, (uint32_t) (from >> 32));
-		blitRegister(words, &n, 0xb4c4, (uint32_t) (2 * srcRow >> 6) << 9);     /* SP_PS_2D_SRC_PITCH */
+		blitRegister(words, &n, 0xb4c4, (pitch >> 6) << 9);                     /* SP_PS_2D_SRC_PITCH */
 		blitRegister(words, &n, 0x8c17, BLIT_DST_INFO);                         /* RB_2D_DST_INFO */
 		blitRegister(words, &n, 0x8c18, (uint32_t) to);                         /* RB_2D_DST */
 		blitRegister(words, &n, 0x8c19, (uint32_t) (to >> 32));
 		blitRegister(words, &n, 0x8c1a, (uint32_t) (2 * rowBytes >> 6));        /* RB_2D_DST_PITCH */
 		blitRegister(words, &n, 0x8401, sshift << 8);                           /* GRAS_2D_SRC_TL_X: in 1/256 */
 		blitRegister(words, &n, 0x8402, (sshift + w - 1) << 8);                 /* GRAS_2D_SRC_BR_X */
-		blitRegister(words, &n, 0x8403, 0);                                     /* GRAS_2D_SRC_TL_Y */
-		blitRegister(words, &n, 0x8404, (rows - 1) << 8);                       /* GRAS_2D_SRC_BR_Y */
+		blitRegister(words, &n, 0x8403, top << 8);                              /* GRAS_2D_SRC_TL_Y */
+		blitRegister(words, &n, 0x8404, bottom << 8);                           /* GRAS_2D_SRC_BR_Y */
 		blitRegister(words, &n, 0x8405, dshift);                                /* GRAS_2D_DST_TL */
-		blitRegister(words, &n, 0x8406, (dshift + w - 1) | (rows - 1) << 16);   /* GRAS_2D_DST_BR */
+		blitRegister(words, &n, 0x8406, (dshift + dw - 1) | (rows - 1) << 16);  /* GRAS_2D_DST_BR */
 		blitCommand(words, &n, 0x26, 0);                                        /* CP_WAIT_FOR_IDLE */
 		blitRegister(words, &n, 0x8e04, BLIT_ECO_A610);                         /* RB_DBG_ECO_CNTL: the blit's */
 		blitCommand(words, &n, 0x2c, 1);                                        /* CP_BLIT */

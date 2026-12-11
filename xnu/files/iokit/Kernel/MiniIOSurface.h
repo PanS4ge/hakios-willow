@@ -170,12 +170,14 @@ void            MiniIOSurfaceClearKept(void);
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 /*
  * Rows [sy, sy + h) of a surface the GPU drew, from column sx, w wide, copied by the GPU's 2D engine to
- * (dx, dy) of the panel's memory (physical, rows of `rowBytes`), and waited for; false when it cannot
- * be (no GPU kept, a surface of a program's own memory, rows the engine cannot address): the caller
- * copies then (RedwoodGPU.cpp; MiniIOMobileFramebuffer.cpp, fb_gpu=1).
+ * (dx, dy) of the panel's memory (physical, rows of `rowBytes`), dw x dh there -- scaled, bilinear when
+ * `filter`, if that is another size -- and waited for; false when it cannot be (no GPU kept, a surface
+ * of a program's own memory, rows the engine cannot address): the caller copies then (RedwoodGPU.cpp;
+ * MiniIOMobileFramebuffer.cpp, fb_gpu=1).
  */
 bool            RedwoodGPUBlitToPanel(MiniIOSurface * surface, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h,
-    uint32_t dx, uint32_t dy, uint64_t panelPhys, uint32_t rowBytes, uint32_t panelHeight);
+    uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, bool filter, uint64_t panelPhys, uint32_t rowBytes,
+    uint32_t panelHeight);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

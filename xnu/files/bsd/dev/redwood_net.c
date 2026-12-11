@@ -19,6 +19,7 @@
 #include <net/bpf.h>
 #include <net/ethernet.h>
 #include <net/if.h>
+#include <net/if_arp.h>
 #include <net/if_ether.h>
 #include <net/if_media.h>
 #include <net/if_types.h>
@@ -33,6 +34,25 @@
 #include <sys/systm.h>
 
 extern void RedwoodWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/RedwoodWLAN.cpp */
+extern void loader_log_putc(char c);
+
+/* every line to the loader's log as well (logdump keeps it; the kernel's own buffer is gone with the run) */
+static int say(const char *format, ...) __printflike(1, 2);
+static int
+say(const char *format, ...)
+{
+	char line[400];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	for (const char *c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+	return printf("%s", line);
+}
+#define printf say
 
 static LCK_GRP_DECLARE(net_lck_grp, "redwood-net");
 static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
@@ -154,6 +174,17 @@ redwood_net_input(const uint8_t *frame, size_t length)
 	char *header;
 
 	trace_frame("in ", frame, length, length);
+	if (length >= ETHER_HDR_LEN + 28 && frame[12] == 0x08 && frame[13] == 0x06) {
+		static unsigned arps;
+		const uint8_t *a = frame + ETHER_HDR_LEN;
+
+		/* every ARP, up to 30: who asks for whom (op 1 a request, 2 a reply) */
+		if (arps++ < 30) {
+			printf("net: ARP in: op %u, %u.%u.%u.%u (%02x:%02x:%02x:%02x:%02x:%02x) asks for %u.%u.%u.%u; to %02x:%02x:%02x:%02x:%02x:%02x\n",
+			    a[6] << 8 | a[7], a[14], a[15], a[16], a[17], a[8], a[9], a[10], a[11], a[12], a[13], a[24], a[25], a[26],
+			    a[27], frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]);
+		}
+	}
 	if (net_ifp == NULL || length < ETHER_HDR_LEN || length > REDWOOD_NET_FRAME_MAX ||
 	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
 		net_count.dropped_in++;
@@ -281,9 +312,20 @@ net_thread(__unused void *parameter, __unused wait_result_t result)
 		total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
 		if (tick % 8192 == 0 && total != said) {
 			said = total;
+			struct ifnet_stats_param ifs = {};
+
 			printf("net: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
 			    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
 			    net_count.dropped_out, net_count.dropped_in);
+			/* where a frame handed up goes: the stack's own counts (no protocol = not IPv4 nor ARP for it) */
+			if (net_ifp != NULL && ifnet_stat(net_ifp, &ifs) == 0) {
+				printf("net: the stack: %llu in, %llu errors, %llu with no protocol, %llu dropped; %llu out, %llu errors; "
+				    "flags %#x, extended %#x\n", ifs.packets_in, ifs.errors_in, ifs.no_protocol, ifs.dropped, ifs.packets_out,
+				    ifs.errors_out, ifnet_flags(net_ifp), ifnet_eflags(net_ifp));
+			}
+			printf("net: ARP: %u received (%u requests, %u replies); sent %u replies, %u requests, %u announcements; "
+			    "%u duplicate addresses\n", arpstat.received, arpstat.rxrequests, arpstat.rxreplies, arpstat.txreplies,
+			    arpstat.txrequests, arpstat.txannounces, arpstat.dupips);
 		}
 		delay_for_interval(quiet < 100 ? 2 : 10, NSEC_PER_MSEC);
 	}

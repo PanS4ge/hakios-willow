@@ -1015,26 +1015,31 @@ events_take(unsigned said)
 		e = *(volatile uint32_t *)(dma + event_at);
 		event_at = (event_at + 4) % EVENT_BUFFER_SIZE;
 		taken += 4;
-		if (said++ >= 200) {
-			continue;                       /* (counted, not said: the log has had enough) */
-		}
+		/*
+		 * Past 200 events, counted and handled but no longer said: the log has had enough. (Once,
+		 * the 200th event ended the handling itself -- the network went deaf and dumb a minute in.)
+		 */
+		bool say_it = said++ < 200;
+
 		if (e & 1) {
 			uint32_t type = e >> 8 & 0xf;
 
-			printf("usb: event %#010x: the device: %s", e, device_events[type]);
-			if (type == 2) {
-				printf(": at %s (DSTS %#x)", speeds[rd(usb + DSTS) & 7], rd(usb + DSTS));
-			} else if (type == 3) {
-				printf(": link state %u", e >> 16 & 0xf);
+			if (say_it) {
+				printf("usb: event %#010x: the device: %s", e, device_events[type]);
+				if (type == 2) {
+					printf(": at %s (DSTS %#x)", speeds[rd(usb + DSTS) & 7], rd(usb + DSTS));
+				} else if (type == 3) {
+					printf(": link state %u", e >> 16 & 0xf);
+				}
+				printf("\n");
 			}
-			printf("\n");
 			if (type == 1) {
 				ep0_reset();
 			}
 		} else {
 			uint32_t ep = e >> 1 & 0x1f, type = e >> 6 & 0xf;
 
-			if (type != 1 && type != 3) {
+			if (say_it && type != 1 && type != 3) {
 				printf("usb: event %#010x: endpoint %u (%s %s): %s, status %#x\n", e, ep, ep >> 1 ? "number" : "control",
 				    ep & 1 ? "IN" : "OUT", endpoint_events[type], e >> 12 & 0xf);
 			}

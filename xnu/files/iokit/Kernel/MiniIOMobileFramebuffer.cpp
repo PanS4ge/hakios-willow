@@ -41,6 +41,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 
 extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
+extern "C" void redwood_display_power(uint64_t arg0, uint64_t arg1, uint32_t count);  /* bsd/dev/redwood_battery.c */
 
 /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
 enum {
@@ -170,8 +171,10 @@ static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
  */
 static TUNABLE(uint32_t, gHud, "fb_hud", 0);
 /*
- * Boot-arg fb_gpu=1: a frame the GPU drew, not scaled, is copied onto the panel by the GPU's 2D engine
- * (RedwoodGPUBlitToPanel), not row by row by the processors; anything else is copied as before.
+ * Boot-arg fb_gpu=1: a frame the GPU drew is copied onto the panel by the GPU's 2D engine
+ * (RedwoodGPUBlitToPanel), not row by row by the processors -- scaled there too, bilinear, so that the
+ * system keeps the iPhone's 1125 x 2436 (its layouts) and the panel still gets its frames from the GPU;
+ * anything else is copied as before.
  */
 static TUNABLE(uint32_t, gFBGPU, "fb_gpu", 0);
 extern "C" {
@@ -899,9 +902,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.cx1 = cx1;
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
-	if (gFBGPU && job.unscaled && s->drawn != 0 && !fDiff && py0 >= 0 && (uint32_t) py1 <= fPanelHeight &&
-	    vinfo.v_physaddr != 0 && RedwoodGPUBlitToPanel(s, (uint32_t) sx, (uint32_t) sy, (uint32_t) sw, (uint32_t) sh,
-	    (uint32_t) px0, (uint32_t) py0, gFBGPU == 2 ? 0 : vinfo.v_physaddr, fRowBytes, fPanelHeight)) {
+	if (gFBGPU && s->drawn != 0 && !fDiff && px0 >= 0 && (uint32_t) px1 <= fPanelWidth && py0 >= 0 &&
+	    (uint32_t) py1 <= fPanelHeight && vinfo.v_physaddr != 0 && RedwoodGPUBlitToPanel(s, (uint32_t) sx, (uint32_t) sy,
+	    (uint32_t) sw, (uint32_t) sh, (uint32_t) px0, (uint32_t) py0, (uint32_t) (px1 - px0), (uint32_t) (py1 - py0), filter,
+	    gFBGPU == 2 ? 0 : vinfo.v_physaddr, fRowBytes, fPanelHeight)) {
 		fGPUFrames++;
 		if (gFBGPU != 2) {
 			return;
@@ -1469,10 +1473,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
 		return kIOReturnSuccess;
+	case kFBMethodRequestPowerChange:               /* backboardd: the display on or off (the backlight with it) */
+		redwood_display_power(args->scalarInputCount > 0 ? in[0] : 0, args->scalarInputCount > 1 ? in[1] : 0,
+		    args->scalarInputCount);
+		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
-	case kFBMethodRequestPowerChange:
 	case kFBMethodChangeFrameInfo:
 		return kIOReturnSuccess;
 
@@ -1721,6 +1728,197 @@ publishAccelerator(IOService * provider)
 	OSSafeReleaseNULL(accelerator);
 }
 
+/* ---- willow: the backlight, where CoreBrightness looks for it ------------------------------------- */
+
+/*
+ * The Control Center slider and Settings' brightness are backboardd's, which hands them to
+ * CoreBrightness. CoreBrightness looks for the panel's light as an AppleARMBacklight service
+ * (CBDisplayContaineriOS) and reads its range from IODisplayParameters: brightness {min, max,
+ * value}; powerlog, CoreMotion, biometrickitd and SpringBoard find the same service with
+ * IOPropertyMatch on "backlight-control" = true. With no such service
+ * BKSDisplayBrightnessIsBrightnessLevelControlAvailable() is 0 and the slider moves nothing.
+ *
+ * This one stands for the KTD3137 that bsd/dev/redwood_battery.c drives by hand: a brightness set
+ * here, 0 to 65536, becomes that chip's 11-bit level. Which keys CoreBrightness writes is not known
+ * from its strings alone, so everything set from user space is logged (the first 40 in full, then
+ * every 200th) and taken: a key that is not understood is only logged.
+ */
+extern "C" int willow_backlight_level(int level);      /* bsd/dev/redwood_battery.c */
+
+#define WILLOW_BRIGHTNESS_MAX   65536
+#define WILLOW_LEVEL_LOWEST     12                      /* the slider's bottom still lit */
+
+class AppleARMBacklight : public IOService
+{
+	OSDeclareDefaultStructors(AppleARMBacklight);
+
+public:
+	using IOService::newUserClient;
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties,
+	    IOUserClient ** handler) APPLE_KEXT_OVERRIDE;
+	void willowParameters(uint32_t value);
+};
+
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
+static unsigned gWillowBacklightSets;
+
+/*
+ * CoreBrightness sends the slider's position as it is (half way: 32768, run 1004), and the KTD's
+ * level is a current, which the eye does not see in proportion: linear, the lower half of the
+ * slider changed little and the upper half cost the battery. So the level goes with the square of
+ * the position, as a phone's slider does (Android on this panel too): half way is a quarter of the
+ * current, the bottom WILLOW_LEVEL_LOWEST.
+ */
+static int
+willowLevelFromBrightness(uint64_t value)
+{
+	if (value == 0) {
+		return 0;
+	}
+	if (value > WILLOW_BRIGHTNESS_MAX) {
+		value = WILLOW_BRIGHTNESS_MAX;
+	}
+	return WILLOW_LEVEL_LOWEST + (int) (value * value * (2047 - WILLOW_LEVEL_LOWEST) /
+	       ((uint64_t) WILLOW_BRIGHTNESS_MAX * WILLOW_BRIGHTNESS_MAX));
+}
+
+/* the other way, for the value shown before CoreBrightness first sets one */
+static uint32_t
+willowBrightnessFromLevel(int level)
+{
+	uint64_t square, root = 0;
+
+	if (level <= WILLOW_LEVEL_LOWEST) {
+		return level <= 0 ? 0 : 1;
+	}
+	square = (uint64_t) (level > 2047 ? 2047 : level) - WILLOW_LEVEL_LOWEST;
+	square = square * WILLOW_BRIGHTNESS_MAX * WILLOW_BRIGHTNESS_MAX / (2047 - WILLOW_LEVEL_LOWEST);
+	for (uint64_t bit = 1ULL << 17; bit != 0; bit >>= 1) {          /* the root is at most 65536 */
+		if ((root + bit) * (root + bit) <= square) {
+			root += bit;
+		}
+	}
+	return (uint32_t) root;
+}
+
+void
+AppleARMBacklight::willowParameters(uint32_t value)
+{
+	OSDictionary * params = OSDictionary::withCapacity(1);
+	OSDictionary * brightness = OSDictionary::withCapacity(3);
+	OSNumber * min = OSNumber::withNumber(0ULL, 32);
+	OSNumber * max = OSNumber::withNumber((unsigned long long) WILLOW_BRIGHTNESS_MAX, 32);
+	OSNumber * now = OSNumber::withNumber((unsigned long long) value, 32);
+
+	if (params != NULL && brightness != NULL && min != NULL && max != NULL && now != NULL) {
+		brightness->setObject("min", min);
+		brightness->setObject("max", max);
+		brightness->setObject("value", now);
+		params->setObject("brightness", brightness);
+		setProperty("IODisplayParameters", params);
+	}
+	OSSafeReleaseNULL(params);
+	OSSafeReleaseNULL(brightness);
+	OSSafeReleaseNULL(min);
+	OSSafeReleaseNULL(max);
+	OSSafeReleaseNULL(now);
+}
+
+IOReturn
+AppleARMBacklight::setProperties(OSObject * properties)
+{
+	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+	OSCollectionIterator * keys;
+	OSObject * next;
+	char who[32] = "?";
+	unsigned call = gWillowBacklightSets++;
+	bool say = call < 40 || call % 200 == 0;
+
+	if (dict == NULL) {
+		return kIOReturnBadArgument;
+	}
+	keys = OSCollectionIterator::withCollection(dict);
+	if (keys == NULL) {
+		return kIOReturnNoMemory;
+	}
+	proc_selfname(who, sizeof(who));
+	while ((next = keys->getNextObject()) != NULL) {
+		const OSSymbol * key = OSDynamicCast(OSSymbol, next);
+		OSObject * value = key != NULL ? dict->getObject(key) : NULL;
+		OSNumber * number = OSDynamicCast(OSNumber, value);
+		OSDictionary * inner = OSDynamicCast(OSDictionary, value);
+
+		if (key == NULL) {
+			continue;
+		}
+		/* IODisplayParameters = {brightness = N} or {brightness = {value = N}}, should it come that way */
+		if (inner != NULL && key->isEqualTo("IODisplayParameters")) {
+			OSObject * b = inner->getObject("brightness");
+			OSDictionary * bd = OSDynamicCast(OSDictionary, b);
+
+			number = OSDynamicCast(OSNumber, bd != NULL ? bd->getObject("value") : b);
+		}
+		if (number != NULL && (key->isEqualTo("brightness") || key->isEqualTo("IODisplayParameters"))) {
+			uint64_t asked = number->unsigned64BitValue();
+			int level = willow_backlight_level(willowLevelFromBrightness(asked));
+
+			willowParameters(asked > WILLOW_BRIGHTNESS_MAX ? WILLOW_BRIGHTNESS_MAX : (uint32_t) asked);
+			if (say) {
+				IOLog("AppleARMBacklight: %s = %llu from %s: the KTD at %d (set %u)\n", key->getCStringNoCopy(),
+				    asked, who, level, call);
+			}
+		} else if (say) {
+			if (number != NULL) {
+				IOLog("AppleARMBacklight: %s = %llu from %s, not used (set %u)\n", key->getCStringNoCopy(),
+				    number->unsigned64BitValue(), who, call);
+			} else if (OSDynamicCast(OSBoolean, value) != NULL) {
+				IOLog("AppleARMBacklight: %s = %s from %s, not used (set %u)\n", key->getCStringNoCopy(),
+				    value == kOSBooleanTrue ? "yes" : "no", who, call);
+			} else {
+				IOLog("AppleARMBacklight: %s (an %s) from %s, not used (set %u)\n", key->getCStringNoCopy(),
+				    value != NULL ? value->getMetaClass()->getClassName() : "nothing", who, call);
+			}
+		}
+	}
+	keys->release();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleARMBacklight::newUserClient(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties,
+    IOUserClient ** handler)
+{
+#pragma unused(owningTask, securityID, properties, handler)
+	static unsigned said;
+	char who[32] = "?";
+
+	if (said++ < 10) {
+		proc_selfname(who, sizeof(who));
+		IOLog("AppleARMBacklight: %s asks for a user client of type %u: there is none\n", who, (unsigned) type);
+	}
+	return kIOReturnUnsupported;
+}
+
+static void
+willowPublishBacklight(IOService * provider)
+{
+	AppleARMBacklight * backlight = OSTypeAlloc(AppleARMBacklight);
+	int level = 2047;                                       /* where the firmware leaves the chip */
+
+	PE_parse_boot_argn("backlight_level", &level, sizeof(level));
+	if (backlight != NULL && backlight->init() && backlight->attach(provider)) {
+		backlight->setName("backlight");
+		backlight->setProperty("backlight-control", kOSBooleanTrue);
+		backlight->willowParameters(willowBrightnessFromLevel(level));
+		backlight->registerService();
+		IOLog("AppleARMBacklight: published for CoreBrightness, brightness %u of %u (KTD %d)\n",
+		    willowBrightnessFromLevel(level), WILLOW_BRIGHTNESS_MAX, level);
+	}
+	OSSafeReleaseNULL(backlight);
+}
+
 /*
  * A picture from inside the kernel (the GPU driver's first ones): rows of 32-bit pixels, put at
  * the top left corner of the panel as they are and cut to its size.
@@ -1752,6 +1950,7 @@ MiniIOMobileFramebufferStart(IOService * provider)
 	if (fb->start(provider)) {
 		publishDisplayNode();
 		publishAccelerator(provider);
+		willowPublishBacklight(provider);
 	} else {
 		fb->detach(provider);
 	}

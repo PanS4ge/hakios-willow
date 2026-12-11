@@ -89,9 +89,21 @@ typedef struct {
 } efi_runtime_services;
 
 typedef struct {
+	uint16_t scan_code;
+	char16 unicode_char;
+} efi_input_key;
+
+struct efi_simple_text_input;
+typedef struct efi_simple_text_input {
+	efi_status (EFIAPI *reset)(struct efi_simple_text_input *self, uint8_t extended_verification);
+	efi_status (EFIAPI *read_key_stroke)(struct efi_simple_text_input *self, efi_input_key *key);
+	void *wait_for_key;
+} efi_simple_text_input;
+
+typedef struct {
 	efi_table_header hdr;
 	char16 *vendor; uint32_t revision; uint32_t pad;
-	efi_handle con_in_handle; void *con_in;
+	efi_handle con_in_handle; efi_simple_text_input *con_in;
 	efi_handle con_out_handle; efi_text_output *con_out;
 	efi_handle stderr_handle; efi_text_output *std_err;
 	efi_runtime_services *rt;

@@ -115,6 +115,7 @@ struct ramfs_mount {
 	uint64_t            rm_nodes;
 	uint64_t            rm_pages;           /* file pages in use */
 	uint64_t            rm_max_pages;
+	uint64_t            rm_shown_pages;  /* the size statfs says: see ramfs_mount */
 	struct ramfs_node **rm_hash;            /* every node by its number, for vfs_vget */
 };
 
@@ -1729,6 +1730,13 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	rm->rm_next_ino = RAMFS_ROOT_INO + 1;
 	/* a runaway writer must not be able to take the whole machine: a quarter of memory at most */
 	rm->rm_max_pages = (max_mem / 4) / PAGE_SIZE;
+	/*
+	 * What it says it holds: 16 GB (or more, if memory allows more). iOS's data volume on a quarter of
+	 * memory (~900 MB on willow) is always "iPhone Storage Full" to it -- its own thresholds are
+	 * gigabytes -- and it then purges caches and warns at every turn. The space that is free is said
+	 * as what is used less than that; a write past rm_max_pages still fails with ENOSPC.
+	 */
+	rm->rm_shown_pages = MAX(rm->rm_max_pages, (16ULL << 30) / PAGE_SIZE);
 
 	rm->rm_hash = kalloc_type(struct ramfs_node *, RAMFS_HASH_SIZE, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
@@ -1747,8 +1755,8 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	sp = vfs_statfs(mp);
 	sp->f_bsize = PAGE_SIZE;
 	sp->f_iosize = PAGE_SIZE;
-	sp->f_blocks = rm->rm_max_pages;
-	sp->f_bfree = sp->f_bavail = rm->rm_max_pages;
+	sp->f_blocks = rm->rm_shown_pages;
+	sp->f_bfree = sp->f_bavail = rm->rm_shown_pages;
 	sp->f_bused = 0;
 	/* there is no table of nodes to run out of; report as many as there could be pages */
 	sp->f_files = rm->rm_max_pages;
@@ -1848,9 +1856,9 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 	VFSATTR_RETURN(fsap, f_objcount, nodes);
 	VFSATTR_RETURN(fsap, f_bsize, PAGE_SIZE);
 	VFSATTR_RETURN(fsap, f_iosize, PAGE_SIZE);
-	VFSATTR_RETURN(fsap, f_blocks, rm->rm_max_pages);
-	VFSATTR_RETURN(fsap, f_bfree, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
-	VFSATTR_RETURN(fsap, f_bavail, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
+	VFSATTR_RETURN(fsap, f_blocks, rm->rm_shown_pages);
+	VFSATTR_RETURN(fsap, f_bfree, rm->rm_shown_pages - MIN(used, rm->rm_shown_pages));
+	VFSATTR_RETURN(fsap, f_bavail, rm->rm_shown_pages - MIN(used, rm->rm_shown_pages));
 	VFSATTR_RETURN(fsap, f_bused, used);
 	VFSATTR_RETURN(fsap, f_files, rm->rm_max_pages);
 	VFSATTR_RETURN(fsap, f_ffree, rm->rm_max_pages - MIN(nodes, rm->rm_max_pages));

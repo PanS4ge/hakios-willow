@@ -59,6 +59,30 @@
 #include <kern/locks.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+#include <stdarg.h>
+
+/*
+ * willow: every line of this file's with the milliseconds since the kernel started in front, for a
+ * timeline of what the modem asks and when (the Wi-Fi domain's assert comes 1.6 ms after its UP).
+ */
+static int mss_printf(const char *format, ...) __printflike(1, 2);
+
+static int
+mss_printf(const char *format, ...)
+{
+	char line[1024];
+	va_list list;
+	uint64_t ns;
+	int length;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	va_start(list, format);
+	length = vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	printf("[%llu.%03llu] %s", ns / 1000000ULL, (ns / 1000ULL) % 1000ULL, line);
+	return length;
+}
+#define printf mss_printf
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern void IOSleep(unsigned int milliseconds);

@@ -47,6 +47,16 @@ __pycache__/
 !/xnuloader/loader.c
 !/xnuloader/mkidentity.py
 !/xnuloader/mkpayload.py
+# willow: the loader's own headers (menu, boot screen, charging screen, fonts, language)
+!/xnuloader/*.h
+
+# willow: kept out -- kernel backups of earlier runs, build leftovers, probe output, others' images
+/prebuilt/*.run*
+/prebuilt/uefi/*.o
+/prebuilt/uefi/orig_shim.*
+/prebuilt/uefi/Mu-ginkgo_4GB.img
+/tools/*.exe
+/willow/out/
 
 /qemu/*
 !/qemu/*.sh

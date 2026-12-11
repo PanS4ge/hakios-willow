@@ -38,7 +38,7 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define CHECKPOINT_SELFTEST 999
 #define PANIC_LOG_SIZE      0x80000u
 #define NVRAM_BANK_SIZE     0x2000u
-#define PANIC_LOG_BASE      (PAYLOAD_BASE + PAYLOAD_MAX_SIZE - 0x100000ULL)
+#define PANIC_LOG_DEFAULT   (PAYLOAD_BASE + PAYLOAD_MAX_SIZE - 0x100000ULL)   /* see choose_window: panic_log_base */
 #define PAYLOAD_MAX_SIZE    0x04000000ULL         /* RAM reserved for the payload in the UEFI memory map */
 
 /* ------------------------------------------------------------------------ */
@@ -85,7 +85,8 @@ static efi_system_table *ST;
 static efi_boot_services *BS;
 static efi_handle IMAGE;
 
-static char log_buf[32768];
+/* 32 KB was full by the 116 s note of Run 37: what came after (a hung kernel's verdict) was lost */
+static char log_buf[262144];
 static uint32_t log_len;
 
 void *
@@ -168,6 +169,8 @@ str_eq(const char *a, const char *b)
  * the screen is left to the kernel (and to "oem screenshot").
  */
 static int screen_quiet;
+/* loader_debug=1 (or -v): the loader's lines on screen up to the hand-off and the survey, as before */
+static int loader_debug;
 
 static void
 put_char(char c)
@@ -183,6 +186,23 @@ put_char(char c)
 		} else {
 			w[0] = (char16)c;
 		}
+		ST->con_out->output_string(ST->con_out, w);
+	}
+}
+
+/* The last BYTES of the log on the console only: print would append to log_buf while reading it. */
+static void
+console_show_tail(uint32_t bytes)
+{
+	char16 w[3] = { 0, 0, 0 };
+	uint32_t end = log_len, i = end > bytes ? end - bytes : 0;
+
+	if (ST->con_out == NULL) {
+		return;
+	}
+	for (; i < end; i++) {
+		w[0] = log_buf[i] == '\n' ? '\r' : (char16)log_buf[i];
+		w[1] = log_buf[i] == '\n' ? '\n' : 0;
 		ST->con_out->output_string(ST->con_out, w);
 	}
 }
@@ -260,9 +280,13 @@ find_log_partition(void)
 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
 	static const char16 want[] = LOG_PARTITION;
+	static efi_block_io *found;     /* it does not move: once found, no more UEFI calls for it */
 	efi_handle *handles;
 	uint64_t count;
 
+	if (found != NULL) {
+		return found;
+	}
 	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
 		return NULL;
 	}
@@ -281,6 +305,7 @@ find_log_partition(void)
 			}
 		}
 		if (match && !EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio))) {
+			found = bio;
 			return bio;
 		}
 	}
@@ -296,14 +321,29 @@ static char out_buf[2 * 1024 * 1024];
 /* the storage's reads for the kernel land here (block_poll); also where the log is read back */
 #define BLOCK_BUFFER_SIZE  (4u << 20)
 static uint8_t block_buffer[BLOCK_BUFFER_SIZE] __attribute__((aligned(0x2000)));
+/*
+ * Set once the kernel has been given block_buffer: from then on a read answer may still be on its
+ * way out of it to the kernel, and write_logs must not read the log back into it.
+ */
+static int block_buffer_lent;
 static const char *staged_data = out_buf;   /* what "upload" sends: normally the log in out_buf */
 static uint64_t staged_len;
+static const char *saved_klog = NULL;
+static uint64_t saved_klog_len = 0;
 
 static void
 compose_logs(const char *klog, uint64_t klog_len)
 {
 	static const char sep[] = "\n== KERNEL LOG ==\n", end[] = "\n== END OF LOG ==\n";
 	uint64_t n = log_len;
+
+	if (klog != NULL && klog_len > 0) {
+		saved_klog = klog;
+		saved_klog_len = klog_len;
+	} else if (saved_klog != NULL && saved_klog_len > 0) {
+		klog = saved_klog;
+		klog_len = saved_klog_len;
+	}
 
 	staged_data = out_buf;
 	memset(out_buf, 0, sizeof(out_buf));
@@ -332,16 +372,16 @@ write_logs(const char *klog, uint64_t klog_len)
 {
 	efi_block_io *bio = find_log_partition();
 
+	if (klog != NULL && klog_len > 0) {
+		print("\n== KERNEL LOG (%d bytes) ==\n", klog_len);
+		for (uint64_t i = 0; i < klog_len; i++) {
+			put_char(klog[i]);
+		}
+		print("\n== END OF KERNEL LOG ==\n");
+	}
+
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
-		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
-		if (klog != NULL) {
-			print("\n== KERNEL LOG ==\n");
-			for (uint64_t i = 0; i < klog_len; i++) {
-				put_char(klog[i]);
-			}
-			print("\n== END OF LOG ==\n");
-		}
 		return;
 	}
 	uint64_t bs = bio->media->block_size;
@@ -367,13 +407,14 @@ write_logs(const char *klog, uint64_t klog_len)
 		 * driver must leave possible (the controller is shared with this one). The line goes into
 		 * the copy the host fetches over USB, not into the partition, which already has the rest.
 		 */
-		if (len <= sizeof(block_buffer)) {
+		if (len <= sizeof(block_buffer) && !block_buffer_lent) {
 			rs = bio->read_blocks(bio, bio->media->media_id, 0, len, block_buffer);
 			same = !EFI_ERROR(rs) && memcmp(block_buffer, out_buf, len) == 0;
 		}
 	}
 	print("log: %d bytes written to logdump (%x), read back %s (%x)\n", len, ws,
-	    EFI_ERROR(ws) ? "not tried" : same ? "the same" : "DIFFERENT", rs);
+	    EFI_ERROR(ws) ? "not tried" : block_buffer_lent ? "not (the kernel's buffer)" : same ? "the same" :
+	    "DIFFERENT", rs);
 	compose_logs(klog, klog_len);
 }
 
@@ -587,25 +628,40 @@ static const struct platform platform_redwood = {
 static const uint32_t willow_core_mpidr[8] = { 0x000, 0x001, 0x002, 0x003, 0x100, 0x101, 0x102, 0x103 };
 
 /*
- * system (mmcblk0p86), 10 GiB of the eMMC, which Android no longer has: the iOS volume and the
- * cryptexes fill its first 8365539328 bytes (WILLOW_NOTES.md), the data of iOS goes behind them.
+ * Redmi Note 8T (willow, SM6125) eMMC partition layout (verified on hardware):
+ * system (mmcblk0p86): 4.5 GiB (9437184 sectors = 4831838208 bytes)
+ *   LBA 10059776 .. 19496959
+ *   Type GUID: 97d7b011-54da-4835-b3c4-917ad6e73d74
+ *   Unique GUID: 5508e144-ce3d-4d8a-a359-46c5df63f862
+ * userdata (mmcblk0p87): 107.2 GiB (224788447 sectors)
+ *   LBA 19496960 .. 244285406
+ *   Type GUID: 1b81e7e6-f50d-419b-a739-2aeef8da3335
+ *   Unique GUID: 4738432d-9ba4-6c5c-cc65-0ba2c9dbb5cf
  */
-static const struct store_part willow_store = {
+static const struct store_part willow_store __attribute__((unused)) = {    /* system: no longer written */
 	.name = "system",
 	.type = { 0x97d7b011, 0x54da, 0x4835, { 0xb3, 0xc4, 0x91, 0x7a, 0xd6, 0xe7, 0x3d, 0x74 } },
-	.uniq = { 0xf3caeb92, 0xf746, 0xd6d9, { 0x37, 0xf5, 0xb0, 0x63, 0xf7, 0x85, 0x1e, 0x7a } },
-	.first_lba = 10059776, .last_lba = 31031295, .block_size = 512, .write_first = BLOCK_WRITE_FIRST,
+	.uniq = { 0x5508e144, 0xce3d, 0x4d8a, { 0xa3, 0x59, 0x46, 0xc5, 0xdf, 0x63, 0xf8, 0x62 } },
+	.first_lba = 10059776, .last_lba = 19496959, .block_size = 512, .write_first = 618646,
 };
 
-/*
- * userdata (mmcblk0p87), the 43 GiB that were Android's data (wiped for this, 2026-10-25): with
- * ufs_write=data, a filesystem of iOS's data lives here, so the whole of it may be written.
- */
 static const struct store_part willow_data_store = {
 	.name = "userdata",
 	.type = { 0x1b81e7e6, 0xf50d, 0x419b, { 0xa7, 0x39, 0x2a, 0xee, 0xf8, 0xda, 0x33, 0x35 } },
-	.uniq = { 0x91e4b97f, 0x59ab, 0x907b, { 0x15, 0xb8, 0x38, 0xf8, 0xe9, 0x04, 0x05, 0x1f } },
-	.first_lba = 31031296, .last_lba = 122142686, .block_size = 512, .write_first = 0,
+	.uniq = { 0x4738432d, 0x9ba4, 0x6c5c, { 0xcc, 0x65, 0x0b, 0xa2, 0xc9, 0xdb, 0xb5, 0xcf } },
+	.first_lba = 19496960, .last_lba = 244285406, .block_size = 512, .write_first = 0,
+};
+
+/*
+ * ufs_write=1 on willow: /var's store (userland var_store) in userdata, past its first 8365539328 bytes
+ * (BLOCK_WRITE_FIRST blocks of 4096, which the kernel insists on). The prebuilt kernel only took
+ * redwood's "darwin" partition; tools/patch_kernel_store.py makes it take the one offered here.
+ */
+static const struct store_part willow_var_store = {
+	.name = "userdata",
+	.type = { 0x1b81e7e6, 0xf50d, 0x419b, { 0xa7, 0x39, 0x2a, 0xee, 0xf8, 0xda, 0x33, 0x35 } },
+	.uniq = { 0x4738432d, 0x9ba4, 0x6c5c, { 0xcc, 0x65, 0x0b, 0xa2, 0xc9, 0xdb, 0xb5, 0xcf } },
+	.first_lba = 19496960, .last_lba = 244285406, .block_size = 512, .write_first = BLOCK_WRITE_FIRST,
 };
 
 static const struct platform platform_willow = {
@@ -619,8 +675,9 @@ static const struct platform platform_willow = {
 	 */
 	.small_cores = 0xf0,
 	.fb_base = 0x5C000000,           /* Mu-Silicium willowPkg: "Display Reserved", 1080 x 2340 */
-	.store = &willow_store,
+	.store = &willow_var_store,
 	.data_store = &willow_data_store,
+	.psci_hvc = 0,
 };
 
 /* The slower cores of this run: the platform's, unless willow_osm() has raised the Gold cluster's clock. */
@@ -659,15 +716,7 @@ static const struct platform *const platforms[] = {
 
 /* ------------------------------------------------------------------------ */
 
-static void
-reboot(void)
-{
-	hc_take_back("before the reset");
-	flush_log();
-	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
-	for (;;) {
-	}
-}
+
 
 /*
  * Return-from-kernel support.
@@ -822,11 +871,11 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 	__asm__ volatile (
                 "msr daifset, #0xf\n"
                 /* Last thing before the MMU goes off: write this stack back to RAM
-                 * (dirty cache lines do not survive, and we come back to this frame). */
-                "mov x2, sp\n"
-                "sub x2, x2, #0x400\n"
+                 * (dirty cache lines do not survive, and we come back to this frame).
+                 * Only clean down from sp to avoid faulting on unmapped guard pages above sp. */
+                "mov x3, sp\n"
+                "sub x2, x3, #0x2000\n"
                 "bic x2, x2, #63\n"
-                "add x3, x2, #0x4000\n"
                 "1: dc cvac, x2\n"
                 "add x2, x2, #64\n"
                 "cmp x2, x3\n"
@@ -973,6 +1022,7 @@ static uint64_t smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, ui
 static uint64_t smc_x3;
 static const struct platform *PLAT;
 static void clean_dcache(uint64_t start, uint64_t end);
+static void boot_screen_tick(void);     /* boot_menu.h */
 static void flush_dcache(uint64_t start, uint64_t end);
 static uint64_t win_base, win_size;     /* XNU's physical memory window (defined with choose_window) */
 
@@ -986,6 +1036,8 @@ struct kernel_live {
 	uint64_t stop;                  /* ours to write: the host wants the run to end ("oem stop") */
 	uint64_t magic2;                /* "XNULIVE2": the kernel is new enough to have what follows */
 	uint64_t sound;                 /* (a virtual address too) the same for a recording of the sound */
+	uint64_t magic3;                /* "XNULIVE3": what follows is there too */
+	uint64_t halt;                  /* the kernel's: 1 iOS asked to power off, 2 to restart (PE_halt_restart) */
 };
 
 /*
@@ -1053,6 +1105,7 @@ static uint64_t recording_len;
 static const char *sound_data;
 static uint64_t sound_len;
 #define KERNEL_LIVE_MAGIC2      0x324556494c554e58ULL
+#define KERNEL_LIVE_MAGIC3      0x334556494c554e58ULL
 #define KERNEL_LIVE_MAGIC       0x214556494c554e58ULL
 #define OTHER_CPU_NOT_STARTED   1000    /* run_on_other_cpu(): the firmware said yes but the core never arrived */
 #define OTHER_CPU_HUNG          1001    /* ... the kernel stopped giving signs of life */
@@ -1066,6 +1119,26 @@ static uint64_t sound_len;
  */
 static uint64_t note_seconds = NOTE_SECONDS;
 
+/*
+ * core0_wfe=1: once this core's interrupts are off (note_seconds on), its pauses between looks at the
+ * kernel's mailbox are spent in WFE, woken by the timer's event stream (every 128 ticks of the 19.2 MHz
+ * counter, 6.7 us) or at once by the kernel's SEV after it raises a storage request -- the core clock-
+ * gated instead of spinning flat out for the whole run. 0 (the default): the spin, as before.
+ */
+static int core0_wfe;
+
+static inline void
+watch_pause(int sleeping)
+{
+	if (sleeping) {
+		__asm__ volatile ("wfe" ::: "memory");
+	} else {
+		for (volatile int i = 0; i < 300; i++) {
+		}
+	}
+}
+#define LIVE_LOG_SECONDS 20     /* after them: the log to logdump this often (write_live_log) */
+
 static void wdt_pet(void);
 static int wdt_armed;
 
@@ -1074,6 +1147,8 @@ static int wdt_armed;
  * for the commands that the host sends meanwhile (usb_poll_command).
  */
 static const struct kernel_live *running_live;
+/* What the kernel asked for when it came back: 0 nothing, 1 power off, 2 restart (struct kernel_live's halt). */
+static uint64_t kernel_halt_request;
 /*
  * running_live as the image had it, copied before the kernel runs: its address fields are the kernel's
  * virtual addresses as linked (add the slide), and the kernel rebases its own pointers when it starts
@@ -1084,6 +1159,8 @@ static const struct kernel_live *running_live;
 static struct kernel_live running_live_seen;
 static uint64_t running_slide;
 static void usb_poll_command(void);
+
+static uint64_t running_started;        /* when the kernel was started on its core (run_on_other_cpu) */
 
 static uint64_t
 seconds_since(uint64_t then)
@@ -1166,6 +1243,111 @@ compose_live_log(const struct kernel_live *live, uint64_t slide)
 	staged_len = n;
 }
 
+/*
+ * After note_seconds (this core's interrupts off, UEFI's services no more): the run's log to logdump
+ * now and then all the same -- the loader's, then the kernel's in order -- straight through the log
+ * partition's BlockIo, which is all the block service itself uses by then. Run 38 reached its home
+ * screen 12 minutes in, and the log ended at 2. What does not fit in out_buf is taken from the
+ * middle of the kernel's: its start and its newest part are the ones that tell.
+ */
+static void
+write_live_log(const struct kernel_live *live, uint64_t slide)
+{
+	static const char sep[] = "\n== KERNEL LOG (written while it runs, at %d s) ==\n";
+	static const char cut[] = "\n[... the middle of the kernel's log: not enough room ...]\n";
+	static const char end[] = "\n== END OF LOG ==\n";
+	efi_block_io *bio = find_log_partition();
+	const char *log, *piece[3];
+	uint64_t plen[3], total = 0, n, room = sizeof(out_buf) - 4096, keep_head = 128 * 1024;
+	uint32_t len, ring_at;
+	int wrapped;
+
+	if (bio == NULL || live == NULL || !hc_list_is_uefis()) {
+		return;
+	}
+	log = (const char *)(live->log + slide);
+	flush_dcache(live->log_len + slide, live->log_len + slide + 4);
+	flush_dcache(live->log_ring_at + slide, live->log_ring_at + slide + 4);
+	flush_dcache(live->log_wrapped + slide, live->log_wrapped + slide + 1);
+	len = *(volatile uint32_t *)(live->log_len + slide);
+	ring_at = *(volatile uint32_t *)(live->log_ring_at + slide);
+	wrapped = *(volatile uint8_t *)(live->log_wrapped + slide);
+	flush_dcache((uint64_t)(uintptr_t)log, (uint64_t)(uintptr_t)log + live->log_head + live->log_ring);
+	if (!wrapped || ring_at >= live->log_ring) {
+		piece[0] = log, plen[0] = len <= live->log_head + live->log_ring ? len : live->log_head + live->log_ring;
+		piece[1] = piece[2] = log, plen[1] = plen[2] = 0;
+	} else {
+		piece[0] = log, plen[0] = live->log_head;
+		piece[1] = log + live->log_head + ring_at, plen[1] = live->log_ring - ring_at;
+		piece[2] = log + live->log_head, plen[2] = ring_at;
+	}
+	total = plen[0] + plen[1] + plen[2];
+
+	n = log_len < 256 * 1024 ? log_len : 256 * 1024;
+	memcpy(out_buf, log_buf, n);
+	/* (the header, with the time in it, by hand: print would add it to log_buf) */
+	{
+		char head[96];
+		uint64_t secs = seconds_since(running_started), h = 0, d = 1;
+
+		for (const char *f = sep; *f && h < sizeof(head) - 24; f++) {
+			if (f[0] == '%' && f[1] == 'd') {
+				for (d = 1; secs / d >= 10; d *= 10) {
+				}
+				for (; d > 0; d /= 10) {
+					head[h++] = (char)('0' + secs / d % 10);
+				}
+				f++;
+			} else {
+				head[h++] = *f;
+			}
+		}
+		memcpy(out_buf + n, head, h);
+		n += h;
+	}
+	{
+		uint64_t avail = room - n - sizeof(cut) - sizeof(end), from = 0;
+
+		for (int pass = 0; pass < 2; pass++) {
+			/* pass 0: the start (all of it if all fits); pass 1: the newest that is left room for */
+			uint64_t lo = pass == 0 ? 0 : (total > avail ? total - (avail - keep_head) : keep_head);
+			uint64_t hi = pass == 0 ? (total > avail ? keep_head : total) : total;
+
+			if (pass == 1) {
+				if (total <= avail) {
+					break;
+				}
+				memcpy(out_buf + n, cut, sizeof(cut) - 1);
+				n += sizeof(cut) - 1;
+			}
+			from = 0;
+			for (int k = 0; k < 3; k++) {
+				uint64_t a = lo > from ? lo - from : 0, b = hi > from ? hi - from : 0;
+
+				if (b > plen[k]) {
+					b = plen[k];
+				}
+				if (a < b) {
+					memcpy(out_buf + n, piece[k] + a, b - a);
+					n += b - a;
+				}
+				from += plen[k];
+			}
+		}
+	}
+	memcpy(out_buf + n, end, sizeof(end) - 1);
+	n += sizeof(end) - 1;
+	out_buf[n] = 0;
+	staged_len = n;
+	{
+		uint64_t bs = bio->media->block_size, wl = (n + 1 + bs - 1) / bs * bs;
+
+		if (wl <= sizeof(out_buf) && !EFI_ERROR(bio->write_blocks(bio, bio->media->media_id, 0, wl, out_buf))) {
+			bio->flush_blocks(bio);
+		}
+	}
+}
+
 static void print(const char *fmt, ...);
 static void flush_log(void);
 static void put_char(char c);
@@ -1181,6 +1363,16 @@ soc_from_voltage(uint32_t mv)
 	if (mv < 4400) return 90 + (int)((mv - 4200) * 10 / 200);
 	return 100;
 }
+
+/*
+ * The PMI632's own fuel gauge (QG), read directly: see qg_poll by the PMIC arbiter's code. 1 when it
+ * gave the battery's voltage (and, once Linux's last state of charge was found, a state of charge).
+ */
+struct qg_reading {
+	int32_t vbat_mv, ibat_ma, soc_percent;  /* soc_percent -1: none */
+};
+static int qg_poll(struct qg_reading *r);
+static uint32_t schg_watch(void);
 
 /* Read-only status query.  No TakeAction call and no charger-limit writes are made here. */
 static void
@@ -1243,6 +1435,26 @@ charger_poll(void)
 			charger_shared.temperature_c = status.battery_temperature_c;
 		}
 	}
+	/*
+	 * The PMIC's fuel gauge itself wins over the UEFI charger driver, which on willow gives a
+	 * voltage some 0.4 V low and 0% for a battery Linux has at 46% (run 58).
+	 */
+	{
+		struct qg_reading qg;
+
+		if (qg_poll(&qg)) {
+			charger_shared.voltage_mv = qg.vbat_mv;
+			have_voltage = 1;
+			flags |= LOADER_BATTERY_VOLTAGE_VALID;
+			if (qg.soc_percent >= 0) {
+				charger_shared.soc_percent = qg.soc_percent;
+				have_soc = 1;
+				flags = (flags | LOADER_BATTERY_VALID) & ~LOADER_BATTERY_SOC_ESTIMATED;
+			} else {
+				have_soc = 0;
+			}
+		}
+	}
 	if (!have_soc && have_voltage) {
 		charger_shared.soc_percent = soc_from_voltage((uint32_t)charger_shared.voltage_mv);
 		flags |= LOADER_BATTERY_VALID | LOADER_BATTERY_SOC_ESTIMATED;
@@ -1250,6 +1462,7 @@ charger_poll(void)
 	if (plugged && charger_shared.soc_percent < 100) {
 		flags |= LOADER_BATTERY_CHARGING;
 	}
+	charger_shared.reserved = schg_watch();
 	charger_shared.flags = flags;
 	charger_shared.polls++;
 	if (!(flags & LOADER_BATTERY_VALID)) charger_shared.failures++;
@@ -2121,6 +2334,7 @@ block_start(void)
 	block_shared.size = sizeof(block_shared);
 	block_shared.buffer_size = BLOCK_BUFFER_SIZE;
 	block_shared.buffer_pa = (uint64_t)(uintptr_t)block_buffer;
+	block_buffer_lent = 1;
 	clean_dcache((uint64_t)(uintptr_t)&block_shared, (uint64_t)(uintptr_t)&block_shared + sizeof(block_shared));
 	block_enabled = 1;
 	print("ufs: block service: %d partitions and %d units, page %x, buffer %x of %d KB\n",
@@ -2307,7 +2521,7 @@ charger_start(void)
 	static const efi_guid qcom_charger_guid = QCOM_CHARGER_GUID;
 	efi_status ex_status, qcom_status, init_status = 0;
 
-	if (charger_enabled || PLAT != &platform_redwood) {
+	if (charger_enabled || (PLAT != &platform_redwood && PLAT != &platform_willow)) {
 		return;
 	}
 	ex_status = BS->locate_protocol(&charger_ex_guid, NULL, (void **)&CHARGER_EX);
@@ -2328,6 +2542,10 @@ charger_start(void)
 }
 
 /* For the record: how much the kernel on the other core has logged so far, and the end of it. */
+static void osm_dump(void);
+/* osmdump=2: 1 while the second dump is due (60 s into the run, the Gold cores up by then), 2 once it is done */
+static int osm_dump_late;
+
 static void
 note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t seconds)
 {
@@ -2354,7 +2572,16 @@ note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t se
 		len = 0;
 	}
 	from = len > 240 ? len - 240 : 0;
-	flush_dcache((uint64_t)(uintptr_t)log + from, (uint64_t)(uintptr_t)log + len);
+	/*
+	 * The whole log so far goes to logdump with this note (compose_logs takes saved_klog), not only
+	 * the last 240 bytes on screen: a line a minute in -- "hfs ... on /private/var: ..." -- is
+	 * otherwise lost between two notes. While it is still the boot's first part it lies in one piece.
+	 */
+	flush_dcache((uint64_t)(uintptr_t)log, (uint64_t)(uintptr_t)log + len);
+	saved_klog = log;
+	/* until the ring after the first part wraps, the log is one piece: all of it; after, the first part */
+	flush_dcache(live->log_wrapped + slide, live->log_wrapped + slide + 1);
+	saved_klog_len = (len <= live->log_head || !*(volatile uint8_t *)(live->log_wrapped + slide)) ? len : live->log_head;
 	print("%d s: the kernel has logged %d bytes, heartbeat %d; the last of it:\n", seconds, (uint64_t)len, live->heartbeat);
 	for (uint32_t i = from; i < len; i++) {
 		put_char(log[i] >= 0x20 && log[i] < 0x7f ? log[i] : log[i] == '\n' ? '\n' : '.');
@@ -2385,6 +2612,521 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
 	return status;
 }
 
+#define QCOM_TCSR_PSHOLD          0x0440B000ULL
+#define PSCI_SYSTEM_OFF           0x84000008u
+#define PSCI_SYSTEM_RESET         0x84000009u
+
+/*
+ * Where the phone goes after a reset is ABL's choice, and ABL takes it from the PMIC: the power-on
+ * block's "soft reset spare" register (PM6125, slave 0, peripheral 0x08, register 0x8F), which keeps
+ * its value through the reset. Linux writes it for "reboot recovery" / "reboot bootloader"
+ * (qpnp-power-on.c qpnp_pon_set_restart_reason; upstream qcom-pon.c): the reason in bits 7:1 for a
+ * "generation 2" block (subtype 4 or 5), in bits 7:2 for an older one. Writing only IMEM's
+ * restart_reason (0x0C12565C), as before Run 42, did nothing: the reset is a hard one, IMEM does
+ * not survive it, and ABL booted the boot partition (iOS) again.
+ *
+ * The way there is willow's PMIC arbiter, version 5 (qcom,spmi@1c40000 of its device tree): reads
+ * through this system's "observer" channel of the peripheral, the write through its own channel
+ * ("chnls") -- allowed only when the arbiter says the channel is this system's (owner 0, "qcom,ee").
+ * Nothing but that one spare register is written.
+ */
+#define SPMI_CORE                 0x01C40000ULL
+#define SPMI_CHNLS                0x01E00000ULL
+#define SPMI_OBSRVR               0x03E00000ULL
+#define SPMI_CNFG                 0x01C0A000ULL
+#define SPMI_CMD                  0x00
+#define SPMI_STATUS               0x08
+#define SPMI_WDATA0               0x10
+#define SPMI_RDATA0               0x18
+#define SPMI_OP_WRITE             (0u << 27)
+#define SPMI_OP_READ              (1u << 27)
+#define PON_PERIPHERAL            0x008         /* slave 0 << 8 | 0x08: the PM6125's power-on block, 0x800 */
+#define PON_SUBTYPE               0x05
+#define PON_SOFT_RB_SPARE         0x8F
+#define PON_REASON_RECOVERY       0x01
+#define PON_REASON_BOOTLOADER     0x02
+
+typedef uint64_t (EFIAPI *efi_raise_tpl_fn)(uint64_t tpl);
+typedef void (EFIAPI *efi_restore_tpl_fn)(uint64_t tpl);
+
+static inline uint32_t
+mmio_rd(uint64_t a)
+{
+	return *(volatile uint32_t *)(uintptr_t)a;
+}
+
+static inline void
+mmio_wr(uint64_t a, uint32_t v)
+{
+	*(volatile uint32_t *)(uintptr_t)a = v;
+}
+
+static const char spmi_dropped[] = "the transfer was dropped";
+
+/* one transfer, its command already given: NULL when done, else what went wrong */
+static const char *
+spmi_wait(uint64_t channel)
+{
+	uint32_t status = 0;
+
+	for (int i = 0; i < 200000; i++) {
+		status = mmio_rd(channel + SPMI_STATUS);
+		if (status & 1) {
+			break;
+		}
+	}
+	if (!(status & 1)) {
+		return "no answer from the arbiter";
+	}
+	if (status & 4) {
+		return "the arbiter refuses";
+	}
+	if (status & 2) {
+		return "the transfer failed";
+	}
+	if (status & 8) {
+		return spmi_dropped;
+	}
+	return NULL;
+}
+
+/* (the UEFI's own PMIC drivers run from timer events: none of them between a command and its answer) */
+static const char *
+spmi_transfer(uint64_t channel, uint32_t command, uint32_t wdata, uint8_t *rdata)
+{
+	const char *problem = NULL;
+
+	for (int tries = 0; tries < 3; tries++) {
+		uint64_t tpl = ((efi_raise_tpl_fn)BS->raise_tpl)(31 /* TPL_HIGH_LEVEL */);
+		if (!(command & SPMI_OP_READ)) {
+			mmio_wr(channel + SPMI_WDATA0, wdata);
+		}
+		mmio_wr(channel + SPMI_CMD, command);
+		problem = spmi_wait(channel);
+		if (problem == NULL && rdata != NULL) {
+			*rdata = (uint8_t)mmio_rd(channel + SPMI_RDATA0);
+		}
+		((efi_restore_tpl_fn)BS->restore_tpl)(tpl);
+		if (problem != spmi_dropped) {
+			break;          /* only a dropped transfer is asked for again */
+		}
+	}
+	return problem;
+}
+
+/* The observer channel (reads only) of peripheral `ppid` (slave << 8 | peripheral), 0 if none. */
+static uint64_t
+spmi_observer(uint32_t ppid)
+{
+	static uint32_t known_ppid[16];
+	static uint64_t known_channel[16];
+	uint32_t version = mmio_rd(SPMI_CORE), channels;
+
+	for (int i = 0; i < 16; i++) {
+		if (known_ppid[i] == ppid && known_channel[i] != 0) {
+			return known_channel[i];
+		}
+	}
+	if (version < 0x50000000u || version >= 0x70000000u) {
+		return 0;
+	}
+	channels = mmio_rd(SPMI_CORE + 0x004) & 0x7ff;
+	if (channels > 512) {
+		channels = 512;
+	}
+	for (uint32_t n = 0; n < channels; n++) {
+		uint32_t map = mmio_rd(SPMI_CORE + 0x900 + 4 * n);
+
+		if (map != 0 && ((map >> 8) & 0xfff) == ppid) {
+			for (int i = 0; i < 16; i++) {
+				if (known_channel[i] == 0) {
+					known_ppid[i] = ppid;
+					known_channel[i] = SPMI_OBSRVR + 0x80ULL * n;
+					break;
+				}
+			}
+			return SPMI_OBSRVR + 0x80ULL * n;
+		}
+	}
+	return 0;
+}
+
+static int
+spmi_read8(uint32_t ppid, uint8_t reg, uint8_t *value)
+{
+	uint64_t observer = spmi_observer(ppid);
+
+	return observer != 0 && spmi_transfer(observer, SPMI_OP_READ | (uint32_t)reg << 4, 0, value) == NULL;
+}
+
+/*
+ * willow's real-time clock: the PM6125's (SPMI slave 0, "qcom,pm8941-rtc" at 0x6000; Linux's
+ * rtc-pm8xxx: enabled by bit 7 of 0x46, the seconds at 0x48..0x4b, the low byte first). It counts
+ * as long as the battery is in, but Android cannot set it: the difference to the real time is kept
+ * in /data (time_daemon's ats_2), which is iOS's now. rtc_offset=N on the command line is that
+ * difference again -- tools/willow-cycle.sh works it out in OrangeFox, the PC's clock less
+ * /sys/class/rtc/rtc0/since_epoch -- and the time is then the counter plus N. Read only.
+ */
+#define PMIC_RTC_PPID             0x060
+#define PMIC_RTC_CTRL             0x46
+#define PMIC_RTC_READ             0x48
+
+static int starts_with(const char *s, const char *prefix);
+
+static uint64_t
+willow_rtc_epoch(const char *cmdline)
+{
+	uint64_t offset = 0, seconds = 0;
+	uint8_t b[4], again, ctrl;
+	const char *c;
+	int got = 0;
+
+	for (c = cmdline; *c != 0; c++) {
+		if (starts_with(c, "rtc_offset=") && (c == cmdline || c[-1] == ' ')) {
+			for (c += 11; *c >= '0' && *c <= '9'; c++) {
+				offset = offset * 10 + (uint64_t)(*c - '0');
+			}
+			break;
+		}
+	}
+	if (offset == 0) {
+		return 0;
+	}
+	if (!spmi_read8(PMIC_RTC_PPID, PMIC_RTC_CTRL, &ctrl) || !(ctrl & 0x80)) {
+		print("rtc: the PMIC's clock cannot be read or is off (control %x)\n", (uint64_t)ctrl);
+		return 0;
+	}
+	for (int tries = 0; tries < 3 && !got; tries++) {
+		got = 1;
+		for (int i = 0; i < 4; i++) {
+			got = got && spmi_read8(PMIC_RTC_PPID, (uint8_t)(PMIC_RTC_READ + i), &b[i]);
+		}
+		got = got && spmi_read8(PMIC_RTC_PPID, PMIC_RTC_READ, &again) && again == b[0];
+	}
+	if (!got) {
+		print("rtc: the PMIC's clock did not read steadily\n");
+		return 0;
+	}
+	seconds = (uint64_t)b[0] | (uint64_t)b[1] << 8 | (uint64_t)b[2] << 16 | (uint64_t)b[3] << 24;
+	print("rtc: the PMIC's clock %d s, with rtc_offset %d: %d s since 1970\n", seconds, offset, seconds + offset);
+	return seconds + offset;
+}
+
+/*
+ * willow's fuel gauge: the PMI632 (SPMI slave 2) has the gauge hardware, "QG" (qcom,qgauge@4800),
+ * which measures the battery's voltage and current, and Linux's driver (qpnp-qg) keeps the state of
+ * charge it works out in the PMIC's memory, "SDAM" (qcom,qg-sdam@b100): a byte at 0x46 that says it
+ * is there, the percentage at 0x47. That is where this starts from (what OrangeFox's Linux last had),
+ * and from there the charge that has gone in or out since is counted with QG's current, against the
+ * battery's 3945 mAh (the "charge_full" of the device's battery profile). Voltage: 194.637 uV a
+ * step; current: 152.588 uA a step (305.176 for the 10 A gauge, subtype 4), positive out of the
+ * battery -- as Linux's qg-util.c has them. All of it read, nothing written.
+ */
+#define QG_PPID                   0x248
+#define QG_SDAM_PPID              0x2b1
+#define QG_SUBTYPE                0x05
+#define QG_LAST_ADC_V_DATA0       0xc0
+#define QG_LAST_ADC_I_DATA0       0xc2
+#define QG_SDAM_VALID             0x46
+#define QG_SDAM_SOC               0x47
+#define QG_BATTERY_UAH            3945000LL
+#define QG_CELL_MOHM              140           /* run 85: 3.54 V at 832 mA out, OCV 3.65 V (Linux) */
+
+/*
+ * Open-circuit voltage to state of charge for a 4.4 V cell like this one (a typical curve; checked
+ * against Linux's QG at the bottom: OCV 3651 mV, 4%). Linear between the points.
+ */
+static int
+soc_from_ocv(int32_t mv)
+{
+	static const int32_t pt[][2] = {
+		{ 3400, 0 }, { 3550, 1 }, { 3620, 3 }, { 3650, 4 }, { 3690, 7 }, { 3720, 10 }, { 3750, 15 },
+		{ 3780, 22 }, { 3810, 32 }, { 3850, 42 }, { 3900, 50 }, { 3950, 56 }, { 4000, 62 },
+		{ 4080, 72 }, { 4150, 80 }, { 4230, 88 }, { 4300, 94 }, { 4380, 100 },
+	};
+	const int n = (int)(sizeof(pt) / sizeof(pt[0]));
+
+	if (mv <= pt[0][0]) {
+		return 0;
+	}
+	for (int i = 1; i < n; i++) {
+		if (mv < pt[i][0]) {
+			return pt[i - 1][1] + (mv - pt[i - 1][0]) * (pt[i][1] - pt[i - 1][1]) / (pt[i][0] - pt[i - 1][0]);
+		}
+	}
+	return 100;
+}
+
+static int
+qg_poll(struct qg_reading *r)
+{
+	static int said, start_soc = -2, subtype = -1;
+	static uint32_t polls;
+	static int64_t used_uas;                /* uA x seconds out of the battery since start_soc */
+	static uint64_t last_tick;
+	uint8_t v0, v1, i0, i1, b = 0;
+	int64_t vbat_uv, ibat_ua;
+	uint64_t now = READ_SYSREG(CNTVCT_EL0);
+
+	if (PLAT != &platform_willow) {
+		return 0;
+	}
+	if (subtype < 0 && spmi_read8(QG_PPID, QG_SUBTYPE, &b)) {
+		subtype = b;
+	}
+	if (!spmi_read8(QG_PPID, QG_LAST_ADC_V_DATA0, &v0) || !spmi_read8(QG_PPID, QG_LAST_ADC_V_DATA0 + 1, &v1) ||
+	    !spmi_read8(QG_PPID, QG_LAST_ADC_I_DATA0, &i0) || !spmi_read8(QG_PPID, QG_LAST_ADC_I_DATA0 + 1, &i1)) {
+		if (said++ < 3) {
+			print("battery: the PMIC's fuel gauge could not be read\n");
+		}
+		return 0;
+	}
+	vbat_uv = (int64_t)((uint32_t)v1 << 8 | v0) * 194637 / 1000;
+	ibat_ua = (int64_t)(int16_t)((uint16_t)i1 << 8 | i0) * (subtype == 4 ? 305176 : 152588) / 1000;
+	if (start_soc == -2) {
+		uint8_t valid = 0, soc = 0xff;
+
+		start_soc = spmi_read8(QG_SDAM_PPID, QG_SDAM_VALID, &valid) && spmi_read8(QG_SDAM_PPID, QG_SDAM_SOC, &soc) &&
+		    valid != 0 && soc <= 100 ? soc : soc_from_ocv((int32_t)(vbat_uv / 1000 + ibat_ua / 1000 * QG_CELL_MOHM / 1000));
+		print("battery: the PMIC's fuel gauge (subtype %d): %d mV, %d mA out; Linux's last state of charge: "
+		    "valid %x, %d%%\n", (uint64_t)(int64_t)subtype, (uint64_t)(vbat_uv / 1000), (uint64_t)(ibat_ua / 1000),
+		    (uint64_t)valid, (uint64_t)soc);
+	} else if (last_tick != 0) {
+		used_uas += ibat_ua * (int64_t)(now - last_tick) / (int64_t)READ_SYSREG(CNTFRQ_EL0);
+	}
+	last_tick = now;
+	if (vbat_uv < 2500000 || vbat_uv > 5000000) {
+		if (said++ < 3) {
+			print("battery: the PMIC's fuel gauge says %d mV: not believed\n", (uint64_t)(vbat_uv / 1000));
+		}
+		return 0;
+	}
+	r->vbat_mv = (int32_t)(vbat_uv / 1000);
+	r->ibat_ma = (int32_t)(ibat_ua / 1000);
+	r->soc_percent = -1;
+	if (start_soc >= 0) {
+		/*
+		 * The count alone drifted: run 85 showed 15% where Linux, a minute later, had 4% (a sample
+		 * every 5 s of a load that jumps is not the charge that went). The cell's own voltage, with
+		 * the drop across its resistance added back, says where it is; the count is pulled toward
+		 * that a little at every poll (a 20 minute time constant), much harder near the bottom, where
+		 * the curve is steep and an optimistic number lets the phone die under the user.
+		 */
+		int64_t full = QG_BATTERY_UAH * 3600 / 100;            /* uA x s in one percent */
+		int64_t counted = (int64_t)start_soc * full - used_uas;
+		int64_t ocv_mv = vbat_uv / 1000 + ibat_ua / 1000 * QG_CELL_MOHM / 1000;
+		int64_t by_voltage = (int64_t)soc_from_ocv((int32_t)ocv_mv) * full;
+		int64_t weight = by_voltage < 15 * full || counted < 15 * full ? 48 : 240;
+
+		used_uas += (counted - by_voltage) / weight;            /* the count, nudged */
+		counted = (int64_t)start_soc * full - used_uas;
+		r->soc_percent = (int32_t)(counted < 0 ? 0 : counted > 100 * full ? 100 : (counted + full / 2) / full);
+	}
+	if (polls++ % 60 == 0) {         /* (every 5 minutes or so) */
+		print("battery: the fuel gauge: %d mV, %d mA out, %d%% (%d uAs used since)\n", (uint64_t)(int64_t)r->vbat_mv,
+		    (uint64_t)(int64_t)r->ibat_ma, (uint64_t)(int64_t)r->soc_percent, (uint64_t)used_uas);
+	}
+	return 1;
+}
+
+/*
+ * The PMI632's charger (SMB5: SPMI slave 2, CHGR 0x1000, DCDC 0x1100, USBIN 0x1300, MISC 0x1600;
+ * Linux's smb5-reg.h), read only, said in the log whenever it changes: is the cable's power there,
+ * what the port was found to be, the input limit and what the adaptive limit (AICL) settled on,
+ * whether the battery is being charged. Run 85: on the computer's port AICL settled at 250 mA (5 x
+ * 50 mA) out of 500, Linux's charger alike -- the phone could not charge there. Returned for the
+ * kernel (the shared page's last word): [7:0] USBIN's interrupt status (bit 4: plugged in), [15:8]
+ * the input limit in force (AICL, 50 mA steps), [23:16] the charger's state (0x1006 [2:0]), [31:24]
+ * the most the input may draw (50 mA steps).
+ */
+static uint32_t
+schg_watch(void)
+{
+	static const struct { uint16_t ppid; uint8_t reg; } regs[] = {
+		{ 0x210, 0x06 }, { 0x210, 0x42 },                       /* charger state, charging enabled */
+		{ 0x211, 0x06 }, { 0x211, 0x08 }, { 0x211, 0x0a }, { 0x211, 0x0b }, /* ICL max, AICL's ICL, AICL, power path */
+		{ 0x213, 0x08 }, { 0x213, 0x10 }, { 0x213, 0x40 }, { 0x213, 0x66 }, { 0x213, 0x70 }, /* APSD, plug, suspend, ICL */
+		{ 0x216, 0x10 }, { 0x216, 0x51 }, { 0x216, 0x53 },       /* MISC status, charger watchdog */
+	};
+	static uint8_t last[sizeof(regs) / sizeof(regs[0])];
+	static int said;
+	static uint32_t polls;
+	uint8_t now[sizeof(regs) / sizeof(regs[0])];
+	int changed = 0;
+
+	if (PLAT != &platform_willow) {
+		return 0;
+	}
+	/*
+	 * UEFI's charger driver arms the charger's watchdog so that a bite stops the charging (0x1653 bit
+	 * 7; Linux leaves that bit clear) and pets it from a timer event -- which no longer runs once this
+	 * core's interrupts are off: run 87 went from charging (state 3) to paused (7), the input limit to
+	 * 0 mA, two minutes in, and iOS never charged. So it is petted here, every poll (5 s; the bark
+	 * comes after 128 s): MISC's BARK_BITE_WDOG_PET (0x1643, smb5-reg.h of ginkgo-q-oss) bit 0; it reads 0
+	 * again. (Run 89 wrote 0x1656 by mistake: no named register there, it read 0 throughout.)
+	 */
+	{
+		static int said_pet;
+		uint64_t observer = spmi_observer(0x216), n;
+
+		if (observer != 0 && (mmio_rd(SPMI_CNFG + 0x700 + 4 * ((n = (observer - SPMI_OBSRVR) / 0x80))) & 7) == 0) {
+			const char *problem = spmi_transfer(SPMI_CHNLS + 0x10000ULL * n, SPMI_OP_WRITE | 0x43u << 4, 0x01, NULL);
+
+			if (problem != NULL && said_pet++ < 3) {
+				print("charger: petting its watchdog: %s\n", problem);
+			} else if (said_pet == 0) {
+				said_pet = -1;
+				print("charger: its watchdog is petted from here on (every poll)\n");
+			}
+		} else if (said_pet++ < 1) {
+			print("charger: the watchdog's channel (MISC, 0x216) is not ours to write: not petted\n");
+		}
+	}
+	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+		now[i] = 0xff;
+		if (!spmi_read8(regs[i].ppid, regs[i].reg, &now[i]) && said < 3) {
+			said++;
+			print("charger: %x of peripheral %x could not be read\n", (uint64_t)regs[i].reg, (uint64_t)regs[i].ppid);
+		}
+		changed |= now[i] != last[i];
+		last[i] = now[i];
+	}
+	if (changed || polls++ % 120 == 0) {
+		print("charger: state %x enabled %x | ICL max %d mA, AICL %d mA (%x), path %x | APSD %x plug %x suspend %x "
+		    "options %x limit %d mA | misc %x wdog %x %x\n", (uint64_t)(now[0] & 7), (uint64_t)now[1],
+		    (uint64_t)now[2] * 50, (uint64_t)now[3] * 50, (uint64_t)now[4], (uint64_t)now[5], (uint64_t)now[6],
+		    (uint64_t)now[7], (uint64_t)now[8], (uint64_t)now[9], (uint64_t)now[10] * 50, (uint64_t)now[11],
+		    (uint64_t)now[12], (uint64_t)now[13]);
+	}
+	return (uint32_t)now[7] | (uint32_t)now[3] << 8 | (uint32_t)(now[0] & 7) << 16 | (uint32_t)now[2] << 24;
+}
+
+/* Put `reason` where ABL looks for it after the reset. 1 when it is there (read back). */
+static int
+pon_set_reboot_reason(uint8_t reason)
+{
+	uint32_t version, channels, map, owner;
+	int channel = -1, writable = 0;
+	uint8_t subtype = 0, spare = 0, back = 0;
+	const char *problem;
+
+	if (PLAT != &platform_willow) {
+		return 0;
+	}
+	version = mmio_rd(SPMI_CORE);
+	if (version < 0x50000000u || version >= 0x70000000u) {
+		print("reboot reason: the PMIC arbiter is version %x, not 5: not written\n", (uint64_t)version);
+		return 0;
+	}
+	channels = mmio_rd(SPMI_CORE + 0x004) & 0x7ff;
+	if (channels > 512) {
+		channels = 512;
+	}
+	for (uint32_t n = 0; n < channels; n++) {
+		map = mmio_rd(SPMI_CORE + 0x900 + 4 * n);
+		if (map == 0 || ((map >> 8) & 0xfff) != PON_PERIPHERAL) {
+			continue;
+		}
+		owner = mmio_rd(SPMI_CNFG + 0x700 + 4 * n) & 7;
+		print("reboot reason: channel %d is the power-on block, written by system %d\n", (uint64_t)n, (uint64_t)owner);
+		if (channel < 0 || owner == 0) {
+			channel = (int)n;
+			writable = owner == 0;
+		}
+	}
+	if (channel < 0 || !writable) {
+		print("reboot reason: %s: not written\n", channel < 0 ? "no channel is the power-on block" : "its channel is not ours");
+		return 0;
+	}
+	uint64_t observer = SPMI_OBSRVR + 0x80ULL * (uint64_t)channel;
+	uint64_t writer = SPMI_CHNLS + 0x10000ULL * (uint64_t)channel;
+
+	if ((problem = spmi_transfer(observer, SPMI_OP_READ | PON_SUBTYPE << 4, 0, &subtype)) != NULL ||
+	    (problem = spmi_transfer(observer, SPMI_OP_READ | PON_SOFT_RB_SPARE << 4, 0, &spare)) != NULL) {
+		print("reboot reason: reading the power-on block: %s\n", problem);
+		return 0;
+	}
+	int shift = (subtype == 4 || subtype == 5) ? 1 : 2;
+	uint8_t mask = (uint8_t)(0xff << shift);
+	uint8_t value = (uint8_t)((spare & ~mask) | ((reason << shift) & mask));
+
+	print("reboot reason: power-on block subtype %d; spare register %x -> %x\n", (uint64_t)subtype, (uint64_t)spare,
+	    (uint64_t)value);
+	if ((problem = spmi_transfer(writer, SPMI_OP_WRITE | PON_SOFT_RB_SPARE << 4, value, NULL)) != NULL ||
+	    (problem = spmi_transfer(observer, SPMI_OP_READ | PON_SOFT_RB_SPARE << 4, 0, &back)) != NULL) {
+		print("reboot reason: writing it: %s\n", problem);
+		return 0;
+	}
+	if (back != value) {
+		print("reboot reason: written %x, but it reads %x\n", (uint64_t)value, (uint64_t)back);
+		return 0;
+	}
+	return 1;
+}
+
+/* reason: 0 (boot partition, iOS), PON_REASON_RECOVERY or PON_REASON_BOOTLOADER */
+static void
+qcom_reset(uint8_t reason)
+{
+	if (reason != 0 && !pon_set_reboot_reason(reason)) {
+		print("reboot reason: not set; the phone restarts as it would\n");
+	}
+	flush_log();
+	if (PLAT == &platform_willow) {
+		__asm__ volatile ("dsb sy\n  isb" ::: "memory");
+		psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
+		/* Fallback if PSCI reset fails */
+		*(volatile uint32_t *)QCOM_TCSR_PSHOLD = 0;
+		__asm__ volatile ("dsb sy\n  isb" ::: "memory");
+	}
+	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+	for (;;) {
+	}
+}
+
+static void
+qcom_poweroff(void)
+{
+	flush_log();
+	if (PLAT == &platform_willow) {
+		psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
+	}
+	ST->rt->reset_system(2 /* EfiResetShutdown */, 0, 0, NULL);
+	for (;;) {
+	}
+}
+
+/*
+ * The running kernel asks for a restart (or power off) at once, without its shutdown -- which is
+ * where runs 53 and 59 stayed for good (kern.redwood.reset_now, osfmk/arm64/loader_return.c): its
+ * "halt" word is RESET_NOW | what, while it goes on running. The storage back from it, its log
+ * written, then the reset (the PMIC's reboot reason first for recovery).
+ */
+#define RESET_NOW                 0x5253000000000000ull         /* "RS" */
+
+static void write_live_log(const struct kernel_live *live, uint64_t slide);
+
+static void
+reset_now(uint64_t what, const struct kernel_live *live, uint64_t slide)
+{
+	print("the kernel asks to %s at once, without its shutdown\n", what == 1 ? "power the phone off" :
+	    what == 3 ? "restart into recovery" : "restart");
+	hc_take_back("reset now");
+	write_live_log(live, slide);
+	if (what == 1) {
+		qcom_poweroff();
+	}
+	qcom_reset(what == 3 ? PON_REASON_RECOVERY : 0);
+}
+
+static void
+reboot(void)
+{
+	hc_take_back("before the reset");
+	flush_log();
+	qcom_reset(0);
+}
+
 /*
  * Run the kernel on the core with that MPIDR and wait until it is back. Returns 0 when it has
  * been and gone (the caller goes on as after loader_return_stub), a negative number if the
@@ -2398,6 +3140,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
     uint64_t budget)
 {
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
+	uint64_t cntkctl = 0;
+	int sleeping = 0;               /* core0_wfe: the pauses in WFE (the event stream is on) */
+	uint64_t live_logged = 0;       /* after note_seconds: when the log last went to logdump */
 	int64_t status;
 	int arrived = 0, watching_only = 0;
 
@@ -2423,10 +3168,12 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	status = psci_call(PSCI_CPU_ON, mpidr, (uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_start);
 
 	started = last_pet = last_battery = last_beat_at = READ_SYSREG(CNTVCT_EL0);
+	running_started = started;
 	print("core %x: the firmware answers %d to the request to start it\n", mpidr, (uint64_t)status);
 	if (PLAT->log_other_cpu) {
 		flush_log();
 	}
+	screen_quiet = 1;
 	while (status == 0) {
 		/*
 		 * The first seconds are the ones in which a new arrangement goes wrong, and a machine
@@ -2442,6 +3189,11 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 				} else {
 					running_live_seen.heartbeat = live != NULL ? live->heartbeat : 0;
 					note_kernel_progress(live != NULL ? &running_live_seen : NULL, slide, noted);
+					if (osm_dump_late == 1 && noted >= 60) {
+						print("osm dump at %d s, the kernel's cores (Gold ones too) running:\n", noted);
+						osm_dump();
+						osm_dump_late = 2;
+					}
 				}
 				flush_log();
 			}
@@ -2456,6 +3208,17 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			__asm__ volatile ("msr daifset, #0xf");
 			group1 = READ_SYSREG(S3_0_C12_C12_7);          /* ICC_IGRPEN1_EL1 */
 			__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" ((uint64_t)0));
+			if (core0_wfe) {
+				/* the timer's event stream: EVNTEN (bit 2), on bit EVNTI = 6 of the counter */
+				cntkctl = READ_SYSREG(CNTKCTL_EL1);
+				__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" ((cntkctl & ~0xfcull) | (6ull << 4) | (1ull << 2)));
+				sleeping = 1;
+			}
+		}
+		if (watching_only && PLAT->log_other_cpu && arrived && live != NULL &&
+		    seconds_since(started) >= live_logged + LIVE_LOG_SECONDS) {
+			live_logged = seconds_since(started);
+			write_live_log(live, slide);
 		}
 		/* both are written by a core with its caches off: look at memory, not at our copy */
 		flush_dcache((uint64_t)(uintptr_t)&other_cpu_done, (uint64_t)(uintptr_t)&other_cpu_done + 8);
@@ -2486,6 +3249,13 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			charger_poll();
 			last_battery = READ_SYSREG(CNTVCT_EL0);
 		}
+		if (arrived && live != NULL && live->magic2 == KERNEL_LIVE_MAGIC2) {
+			flush_dcache((uint64_t)(uintptr_t)&live->magic3, (uint64_t)(uintptr_t)&live->halt + 8);
+			if (live->magic3 == KERNEL_LIVE_MAGIC3 && (live->halt & ~0xffull) == RESET_NOW &&
+			    (live->halt & 0xff) >= 1 && (live->halt & 0xff) <= 3) {
+				reset_now(live->halt & 0xff, live, slide);
+			}
+		}
 		if (arrived && live != NULL) {
 			/* the kernel's heartbeat, from memory (see note_kernel_progress) */
 			flush_dcache((uint64_t)(uintptr_t)&live->heartbeat, (uint64_t)(uintptr_t)&live->heartbeat + sizeof(live->heartbeat));
@@ -2501,6 +3271,7 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			block_poll();
 		}
 		usb_poll_command();
+		boot_screen_tick();
 		if (block_enabled) {
 			/*
 			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
@@ -2509,8 +3280,11 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			 */
 			for (int k = 0; k < 64; k++) {
 				block_poll();
-				for (volatile int i = 0; i < 300; i++) {
-				}
+				watch_pause(sleeping);
+			}
+		} else if (sleeping) {
+			for (int k = 0; k < 8; k++) {
+				watch_pause(sleeping);
 			}
 		} else {
 			for (volatile int i = 0; i < 20000; i++) {
@@ -2519,6 +3293,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	}
 	running_live = NULL;
 
+	if (sleeping) {
+		__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" (cntkctl));
+	}
 	if (watching_only) {
 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));
 		__asm__ volatile ("msr daif, %0" : : "r" (daif));
@@ -2612,6 +3389,11 @@ exception_handler(int64_t type, uint64_t *ctx)
 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
 	    ctx[EXC_CTX_ELR] - (uint64_t)(uintptr_t)&__ImageBase);
 	flush_log();
+	screen_quiet = 0;
+	print("\n=== EXCEPTION HALTED: Resetting in 30 seconds ===\n");
+	for (volatile uint64_t i = 0; i < 30ULL * 15000000ULL; i++) {
+		__asm__ volatile ("nop");
+	}
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 	for (;;) {
 	}
@@ -2692,7 +3474,13 @@ parse_payload(struct payload_info *pi, int verbose)
 		} else if (str_eq(e->name, "kernel")) {
 			pi->kernel = p + sizeof(*e);
 		} else if (str_eq(e->name, "cmdline")) {
-			pi->cmdline = text;
+			/* copied out: the kernel's window may take the payload's RAM once the kernel runs (choose_window) */
+			static char cmdline_copy[4096];
+			uint32_t n = e->size < sizeof(cmdline_copy) - 1 ? e->size : (uint32_t)sizeof(cmdline_copy) - 1;
+
+			memcpy(cmdline_copy, text, n);
+			cmdline_copy[n] = 0;
+			pi->cmdline = cmdline_copy;
 		} else if (str_eq(e->name, "physbase")) {
 			pi->forced_base = parse_number(text, 16); /* testing aid; must be free RAM */
 		} else if (str_eq(e->name, "rdres")) {
@@ -2765,7 +3553,11 @@ static struct {
 	uint64_t base;
 	uint32_t width, height, stride;
 } SCREEN;
+#include "willow_lang_store.h" /* willow: English or Polish, kept next to the loader */
+#include "boot_menu.h"
+#include "charge_screen.h"     /* the battery instead of iOS when the charger alone powered the phone on */
 static uint64_t win_base, win_size; /* XNU's physical memory window, claimed once */
+static uint64_t panic_log_base = PANIC_LOG_DEFAULT;     /* the kernel's panic log ("pram"), outside the window */
 static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
 static char last_result[64] = "idle";
 
@@ -2832,28 +3624,57 @@ choose_window(const struct payload_info *pi)
 		print("GetMemoryMap failed\n");
 		return 0;
 	}
+	/*
+	 * win_top=ADDRESS (hex) on the command line: the window ends there at the most -- 100000000 keeps
+	 * the kernel's RAM under 4 GB, should a driver turn out to hand the hardware 32-bit addresses.
+	 */
+	uint64_t top_limit = 0, best_pram = 0;
+	for (const char *c = pi->cmdline; c != NULL && *c; c++) {
+		if (starts_with(c, "win_top=") && (c == pi->cmdline || c[-1] == ' ')) {
+			top_limit = parse_number(c + 8, 16);
+		}
+	}
 	for (uint64_t off = 0; off < map_size; off += desc_size) {
 		efi_memory_descriptor *d = (efi_memory_descriptor *)(map_buf + off);
 		if (d->type != EfiConventionalMemory) {
 			continue;
 		}
-		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
-		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
+		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12), pram = 0;
+		uint64_t alo = (lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
+		/*
+		 * The payload sits in RAM that UEFI considers free. It is read only before the kernel starts
+		 * (parse_payload copies the command line out; run_kernel copies the kernel, the ramdisk and
+		 * the resident image to the bottom of the window), so the window may go on through it when
+		 * there is room enough under it for all of that -- willow: 0xa2000000 to 0x13e000000, 2.4 GB,
+		 * instead of the 1.25 GB under 0xf0000000. The panic log ("pram", which was in the payload's
+		 * last megabyte) then goes just past the window's end, inside the same free block. Otherwise
+		 * the window keeps clear of the payload, as before.
+		 */
 		if (lo < pay_hi && hi > pay_lo) {
-			if (pay_lo - lo > hi - pay_hi && pay_lo > lo) {
+			uint64_t top = top_limit != 0 && top_limit < hi ? top_limit : hi;
+			uint64_t end = (top - PANIC_LOG_SIZE) & ~(BASE_ALIGN - 1);
+
+			if (pay_lo > alo && pay_lo - alo >= 0x20000000ULL && end > pay_hi && end + PANIC_LOG_SIZE <= hi) {
+				pram = end;
+				hi = end;
+			} else if (pay_lo - lo > hi - pay_hi && pay_lo > lo) {
 				hi = pay_lo;
 			} else {
 				lo = pay_hi;
 			}
 		}
 		lo = (lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
+		if (pram == 0 && top_limit != 0 && hi > top_limit) {
+			hi = top_limit;
+		}
 		hi &= ~(BASE_ALIGN - 1);
 		if (hi > lo && hi - lo > best_size) {
 			best_base = lo;
 			best_size = hi - lo;
+			best_pram = pram;
 		}
 	}
-	print("largest free block %x size %x\n", best_base, best_size);
+	print("largest free block %x size %x%s\n", best_base, best_size, best_pram != 0 ? " (through the payload's RAM)" : "");
 	if (pi->forced_base != 0) {
 		best_base = pi->forced_base;
 		best_size = MAX_MEM_SIZE;
@@ -2867,6 +3688,14 @@ choose_window(const struct payload_info *pi)
 	print("phys window %x size %x, claim status %x\n", best_base, best_size, s);
 	if (EFI_ERROR(s)) {
 		return 0;
+	}
+	if (best_pram != 0 && best_base + best_size == best_pram && pi->forced_base == 0) {
+		uint64_t at = best_pram;
+		efi_status ps = BS->allocate_pages(AllocateAddress, EfiLoaderData, PANIC_LOG_SIZE >> 12, &at);
+
+		/* (past the window whatever the claim says: the old place is the kernel's RAM now) */
+		print("panic log at %x (past the window), claim status %x\n", best_pram, ps);
+		panic_log_base = best_pram;
 	}
 	win_base = best_base;
 	win_size = best_size;
@@ -3117,7 +3946,9 @@ osm_dump(void)
 	    (uint64_t)differ, (uint64_t)((silver[0x704 / 4] & 0x3ff) * 192 / 10), (uint64_t)((gold[0x704 / 4] & 0x3ff) * 192 / 10));
 }
 
-static int
+static const char *selected_cmdline = NULL;
+
+int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
 {
 	static uint8_t map_buf[65536];
@@ -3128,6 +3959,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
 		print("no kernel in payload\n");
 		return 0;
+	}
+	if (selected_cmdline != NULL) {
+		pi.cmdline = selected_cmdline;
 	}
 	if (!have_checkpoint) {
 		checkpoint = pi.checkpoint;
@@ -3163,6 +3997,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (vm_lo < KERNEL_VIRT_BASE + KERNEL_LINK_OFFSET || entry_va == 0) {
 		print("unexpected kernel layout\n");
 		return 0;
+	}
+	if (win_size == 0) {
+		print_memory_map();     /* (once: what there is besides the window, for giving the kernel more of it) */
 	}
 	if (!choose_window(&pi)) {
 		return 0;
@@ -3214,7 +4051,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	/* everything up to topOfKernelData is the kernel's static region: it must cover both images */
 	uint64_t dt_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
-	uint64_t dt_max = 0x10000;
+	uint64_t dt_max = 0x80000;
 	uint64_t ba_pa = dt_pa + dt_max;
 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
 
@@ -3309,6 +4146,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uefi_clocks(pi.cmdline);
 	uefi_npa(pi.cmdline);
 	for (const char *c = pi.cmdline; *c; c++) {
+		if (starts_with(c, "core0_wfe=1") && (c == pi.cmdline || c[-1] == ' ')) {
+			core0_wfe = 1;
+			print("core 0 waits in WFE between its looks at the kernel once its interrupts are off\n");
+			break;
+		}
+	}
+	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "note_seconds=") && (c == pi.cmdline || c[-1] == ' ')) {
 			note_seconds = 0;
 			for (c += 13; *c >= '0' && *c <= '9'; c++) {
@@ -3323,8 +4167,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	if (PLAT == &platform_willow) {
 		for (const char *c = pi.cmdline; *c; c++) {
-			if (starts_with(c, "osmdump=1") && (c == pi.cmdline || c[-1] == ' ')) {
+			if (starts_with(c, "osmdump=") && (c[8] == '1' || c[8] == '2') && (c == pi.cmdline || c[-1] == ' ')) {
 				osm_dump();
+				osm_dump_late = c[8] == '2';
 				break;
 			}
 		}
@@ -3332,13 +4177,28 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	small_cores_now = PLAT->small_cores;
 	if (PLAT == &platform_willow) {
 		for (const char *c = pi.cmdline; *c; c++) {
-			if (starts_with(c, "osm=") && (c == pi.cmdline || c[-1] == ' ') && (c[4] == '1' || c[4] == '2') &&
-			    (c[5] == 0 || c[5] == ' ')) {
+			/*
+			 * osm=3: Silver only. Gold's OSM is set up by the firmware when its cores start (PSCI
+			 * CPU_ON), after this; a row asked for before (enable 2, its sequencer still zero) may be
+			 * what keeps the cluster on its 300 MHz source. Linux asks only once the cores are on.
+			 */
+			if (starts_with(c, "osm=") && (c == pi.cmdline || c[-1] == ' ') && (c[4] == '1' || c[4] == '2' ||
+			    c[4] == '3') && (c[5] == 0 || c[5] == ' ')) {
 				static const uint64_t osm[2] = { 0x0F521000ULL, 0x0F523000ULL };
 				const uint32_t row[2] = { 7, c[4] == '2' ? 7 : 6 };
 				uint64_t f = READ_SYSREG(CNTFRQ_EL0), reg = 0, t0, t1;
 
-				for (int k = 0; k < 2; k++) {
+				/*
+				 * With osm=3 the kernel raises Gold once its cores run (redwood_osm.c, osm_gold, 1804 MHz
+				 * by default): Gold (Kryo 260 Gold, A73-like) is then the faster cluster at the same clock,
+				 * and Silver the "small" one for the scheduler.
+				 */
+				if (c[4] == '3') {
+					small_cores_now = 0x0f;
+					print("osm=3: Gold is left for the kernel to raise; Silver is the slower cluster\n");
+				}
+
+				for (int k = 0; k < (c[4] == '3' ? 1 : 2); k++) {
 					volatile uint32_t *r = (volatile uint32_t *)(uintptr_t)osm[k];
 
 					for (int core = 0; core < 4; core++) {
@@ -3372,6 +4232,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	/* "bootcpu=N" among the kernel's arguments: run it on core N (see run_on_other_cpu) */
 	uint64_t this_mpidr = READ_SYSREG(MPIDR_EL1) & 0xFFFFFF, kernel_mpidr = this_mpidr;
+	if (PLAT == &platform_willow) {
+		/* willow: XNU MUST run on core 1 so core 0 stays resident in UEFI block_poll() */
+		kernel_mpidr = platform_core_mpidr(PLAT, 1);
+	}
 	/* "cpus=N" or "cpumask=M" there too: the kernel may have more cores than the one it starts on */
 	int more_cores = 0, battery_requested = 0, ufs_requested = 0;
 	/* "torch=N" (not 0) there too: the phone's flashlight is the kernel's (bsd/dev/redwood_torch.c) */
@@ -3387,6 +4251,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = platform_core_mpidr(PLAT, c[8] - '0');
+		} else if (starts_with(c, "core=") && (c == pi.cmdline || c[-1] == ' ') && c[5] >= '0' && c[5] <= '7') {
+			kernel_mpidr = platform_core_mpidr(PLAT, c[5] - '0');
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
@@ -3406,6 +4272,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				block_write_requested = 2;
 			}
 		}
+		loader_debug |= (starts_with(c, "loader_debug=1") || (starts_with(c, "-v") && (c[2] == 0 || c[2] == ' '))) &&
+		    (c == pi.cmdline || c[-1] == ' ');
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
 	}
@@ -3415,7 +4283,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (ufs_requested >= 2) {
 		hc_init();              /* (ufs_native=: UEFI's transfer list kept, before anything reads) */
 	}
-	if (ufs_requested >= 1) {
+	/* diagnostics only (block_start finds the partitions itself): ~2 s of hashing, and its lines */
+	if (ufs_requested == 1 || (ufs_requested >= 1 && loader_debug)) {
 		ufs_survey();
 	}
 	if (ufs_requested >= 2) {
@@ -3502,6 +4371,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	for (const char *c = base_cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
 		ba->commandLine[n++] = *c;
 	}
+	if (PLAT == &platform_willow) {
+		for (const char *c = "bootcpu=1 core=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+	}
 	/* one processor unless the payload asks for more (of two "cpus=" the kernel takes the first) */
 	if (!more_cores) {
 		for (const char *c = "cpus=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
@@ -3582,8 +4456,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data);
 	dt_prop_str(&w, "platform-name", "t8015");
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
-	dt_prop_padded(&w, "serial-number", "RDW00POCOX5P", 32);
-	dt_prop_padded(&w, "mlb-serial-number", "RDW00POCOX5PMLB00", 32);
+	/* Settings > General > About shows serial-number: each phone its own name there */
+	if (PLAT == &platform_willow) {
+		dt_prop_padded(&w, "serial-number", "REDMI8T", 32);
+		dt_prop_padded(&w, "mlb-serial-number", "REDMI8TWILLOW", 32);
+	} else {
+		dt_prop_padded(&w, "serial-number", "RDW00POCOX5P", 32);
+		dt_prop_padded(&w, "mlb-serial-number", "RDW00POCOX5PMLB00", 32);
+	}
 	dt_prop_padded(&w, "model-number", "MQAC2", 32);
 	dt_prop_padded(&w, "region-info", "LL/A", 32);
 	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
@@ -3591,6 +4471,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "#size-cells", 2);
 
 	dt_begin(&w, "chosen");
+	dt_prop_str(&w, "boot-args", ba->commandLine);
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
 	dt_prop_u64(&w, "dram-base", phys_base);
 	dt_prop_u64(&w, "dram-size", win_size);
@@ -3602,6 +4483,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
 	uint64_t epoch = firmware_epoch();
+	if (epoch == 0 && PLAT == &platform_willow) {
+		epoch = willow_rtc_epoch(ba->commandLine);
+	}
 	if (epoch != 0) {
 		dt_prop_u64(&w, "boot-epoch", epoch);
 	}
@@ -3701,8 +4585,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_end(&w);
 
 	/* Panic log region: RAM outside XNU's window (tail of the payload reservation). */
-	uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
-	memset((void *)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
+	uint64_t pram_reg[2] = { panic_log_base, PANIC_LOG_SIZE };
+	memset((void *)panic_log_base, 0, PANIC_LOG_SIZE);
 	dt_begin(&w, "pram");
 	dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
 	dt_end(&w);
@@ -3819,7 +4703,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * lines every two seconds dragged the kernel's console and iOS's frames up the panel with them.
 	 * The log still goes to log_buf and the log partition.
 	 */
-	if (SCREEN.base != 0) {
+	if (SCREEN.base != 0 && kernel_mpidr == this_mpidr) {
 		screen_quiet = 1;
 	}
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
@@ -3847,7 +4731,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			}
 		}
 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
-		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
+		clean_dcache(sp_now - 0x2000, sp_now);
 		flush_dcache(phys_base, top);
 		if (checkpoint == CHECKPOINT_SELFTEST) {
 			/* Do not enter the kernel at all: exercise only the return path. */
@@ -3885,6 +4769,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 
 	/* --- the kernel came back ------------------------------------------- */
+	screen_quiet = 0;
 	wdt_set_ms(WDT_BITE_MS);
 	hc_take_back("the kernel came back");   /* before anything here touches the storage */
 	if (hc_known) {
@@ -3915,6 +4800,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			recording_data = (const char *)recording[0];
 			recording_len = recording[1];
 			print("the kernel left a screen recording: %d bytes at %x\n", recording_len, recording[0]);
+		}
+	}
+	/* iOS's "turn off" or restart: the kernel came back for it (osfmk/arm64/loader_return.c, redwood_halt_restart) */
+	if (kernel_live != NULL && kernel_live->magic2 == KERNEL_LIVE_MAGIC2) {
+		flush_dcache((uint64_t)(uintptr_t)&kernel_live->magic3, (uint64_t)(uintptr_t)&kernel_live->halt + 8);
+		if (kernel_live->magic3 == KERNEL_LIVE_MAGIC3 && kernel_live->halt >= 1 && kernel_live->halt <= 3) {
+			kernel_halt_request = kernel_live->halt;
+			print("the kernel came back to %s\n", kernel_halt_request == 1 ? "power the phone off" :
+			    kernel_halt_request == 3 ? "restart into recovery" : "restart");
 		}
 	}
 	sound_data = NULL;
@@ -4143,6 +5037,20 @@ starts_with(const char *s, const char *prefix)
 		}
 	}
 	return 1;
+}
+
+/* Is WORD on the cmdline as a word of its own? */
+static int
+cmdline_has(const char *cmdline, const char *word)
+{
+	size_t n = str_len(word);
+
+	for (const char *c = cmdline; c != NULL && *c; c++) {
+		if ((c == cmdline || c[-1] == ' ') && starts_with(c, word) && (c[n] == 0 || c[n] == ' ')) {
+			return 1;
+		}
+	}
+	return 0;
 }
 
 /*
@@ -4510,6 +5418,7 @@ efi_main(efi_handle image, efi_system_table *st)
 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
 	print("platform %s\n", PLAT->name);
+	willow_lang_load();
 
 	install_exception_hook();
 	wdt_arm();
@@ -4520,9 +5429,129 @@ efi_main(efi_handle image, efi_system_table *st)
 		usb_command_loop();
 	}
 
-	/* One-shot mode: run the kernel that came with the image, then reset. */
-	if (have_payload) {
+	/* Powered on by the charger alone: the battery until the power key is held (or off when it is unplugged) */
+	if (have_payload && SCREEN.base != 0 && charge_started_by_charger(pi.cmdline)) {
+		charge_screen();
+	}
+
+	/* Interactive iOS Boot Menu */
+	if (have_payload && SCREEN.base != 0) {
+		int choice = ios_boot_menu();
+		if (choice >= 3) {
+			/* 4 restart, 5 OrangeFox, 6 fastboot (ABL's choice after the reset: qcom_reset), 7 off */
+			const char *const said[] = { TR("Restarting…", "Restart…"), TR("Restarting to OrangeFox…",
+				"Restart do OrangeFox…"), TR("Restarting to fastboot…", "Restart do fastboot…"),
+				TR("Powering off…", "Wyłączanie…") };
+			print("boot menu: choice %d\n", (uint64_t)choice + 1);
+			menu_paint_message(said[choice - 3]);
+			BS->stall(800000);
+			if (choice == 6) {
+				qcom_poweroff();
+			}
+			qcom_reset(choice == 4 ? PON_REASON_RECOVERY : choice == 5 ? PON_REASON_BOOTLOADER : 0);
+		}
+
+		if (choice == 2) {
+			/*
+			 * iOS with the kernel's log on the screen: the payload's own command line with -v in
+			 * front (a command line written here went stale: Runs 29-31, and ufs_write=data of an
+			 * older /var).
+			 */
+			static char verbose[4096];
+			const char *from = pi.cmdline != NULL ? pi.cmdline : "";
+			uint32_t n = 0;
+
+			verbose[n++] = '-';
+			verbose[n++] = 'v';
+			verbose[n++] = ' ';
+			while (*from != 0 && n < sizeof(verbose) - 1) {
+				verbose[n++] = *from++;
+			}
+			verbose[n] = 0;
+			fb_fill_rect(0, 0, SCREEN.width, SCREEN.height, 0);
+			selected_cmdline = verbose;
+			run_kernel(0, 0);
+		} else {
+			/*
+			 * Choice 0: Standard SpringBoard GUI. The boot screen, and the loader's lines to
+			 * logdump only, until iOS draws its first frame (boot_screen_tick); with
+			 * loader_debug=1 or -v the lines on screen, as before.
+			 */
+			if (cmdline_has(pi.cmdline, "loader_debug=1") || cmdline_has(pi.cmdline, "-v")) {
+				fb_fill_rect(0, 0, SCREEN.width, SCREEN.height, COLOR_BG);
+				fb_draw_apple_logo(SCREEN.width / 2, SCREEN.height / 2 - 80, 2, COLOR_TEXT_WHITE);
+			} else {
+				screen_quiet = 1;
+				boot_screen_draw();
+			}
+			/*
+			 * The payload's own cmdline (mkpayload.py --cmdline), not one built into the loader:
+			 * a string here silently overrode every cmdline change of Runs 29-31 (-v, note_seconds).
+			 */
+			selected_cmdline = NULL;
+			if (choice == 1) {
+				/*
+				 * "iOS 16.5 – ostro": the payload's command line with fbscale=2 made fbscale=3 (the
+				 * same length), so the display is 1125 x 2436 at three pixels a point -- sharper,
+				 * the GPU slower; MiniIOMobileFramebuffer and init's screen_scale follow the boot-arg.
+				 */
+				static char sharp[4096];
+				const char *from = pi.cmdline != NULL ? pi.cmdline : "";
+				uint32_t n = 0;
+
+				while (from[n] != 0 && n < sizeof(sharp) - 1) {
+					sharp[n] = from[n];
+					if (n >= 8 && sharp[n] == '2' && (n == 8 || sharp[n - 9] == ' ') &&
+					    sharp[n - 8] == 'f' && sharp[n - 7] == 'b' && sharp[n - 6] == 's' && sharp[n - 5] == 'c' &&
+					    sharp[n - 4] == 'a' && sharp[n - 3] == 'l' && sharp[n - 2] == 'e' && sharp[n - 1] == '=') {
+						sharp[n] = '3';
+					}
+					n++;
+				}
+				sharp[n] = 0;
+				print("boot menu: scale 3 (fbscale=2 made fbscale=3)\n");
+				selected_cmdline = sharp;
+			}
+			run_kernel(0, 0);
+		}
+	} else if (have_payload) {
 		run_kernel(0, 0);
+	}
+	/*
+	 * Back from a run that had the boot screen: what the screen did not show, the end of it (all of it
+	 * is in logdump); the whole kernel log would scroll by for minutes.
+	 */
+	/* iOS was turned off or restarted from its own menu: do that, without the log on the screen (logdump has it) */
+	if (kernel_halt_request != 0 && SCREEN.base != 0) {
+		menu_paint_message(kernel_halt_request == 1 ? TR("Powering off…", "Wyłączanie…") : kernel_halt_request == 3 ?
+		    TR("Restarting to recovery…", "Restart do recovery…") : TR("Restarting…", "Restart…"));
+		BS->stall(800000);
+	}
+	if (kernel_halt_request == 1) {
+		qcom_poweroff();
+	} else if (kernel_halt_request == 2) {
+		reboot();
+	} else if (kernel_halt_request == 3) {
+		qcom_reset(PON_REASON_RECOVERY);        /* (the computer flashes the next image there: tools/willow.py) */
+	}
+	uint64_t klog_from = 0;
+	if (boot_screen_t0 != 0) {
+		boot_screen_on = 0;
+		fb_fill_rect(0, 0, SCREEN.width, SCREEN.height, 0xFF000000U);
+		console_show_tail(2048);
+		klog_from = saved_klog_len > 4096 ? saved_klog_len - 4096 : 0;
+	}
+	screen_quiet = 0;
+	if (saved_klog != NULL && saved_klog_len > 0) {
+		print("\n=== RETURNED KERNEL LOG (%d bytes) ===\n", saved_klog_len);
+		for (uint64_t i = klog_from; i < saved_klog_len; i++) {
+			put_char(saved_klog[i]);
+		}
+		print("\n=== END OF KERNEL LOG ===\n");
+	}
+	print("\n=== SYSTEM HALTED: Rebooting in 5 seconds ===\n");
+	for (volatile uint64_t i = 0; i < 5ULL * 15000000ULL; i++) {
+		__asm__ volatile ("nop");
 	}
 	reboot();
 	return 0;
