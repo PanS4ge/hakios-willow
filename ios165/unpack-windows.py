@@ -4,7 +4,8 @@
 usage: unpack-windows.py [rootfs] [cryptex] [app] [jobs]     (default: all four)
 
 Needs rootfs.dmg, cryptex-os.dmg and cryptex-app.dmg here (fetch-from-ipsw.py), 7-Zip 23+ and
-../tools/unzbm (7-Zip leaves every LZBITMAP file empty, its data in NTFS streams). What a step
+../tools/unzbm (7-Zip leaves every LZBITMAP file empty, its data in NTFS streams; its zbm.dll is
+made by ../tools/unzbm/build.sh, once). What a step
 replaces is first renamed to NAME.old (the 16.7.16 copy the image was made of before), never
 deleted. Unlike fetch.sh this also moves the applications iOS keeps in
 private/var/staged_system_apps into Applications (userland/build.sh does it on Linux, and

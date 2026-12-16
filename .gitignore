@@ -41,6 +41,9 @@ __pycache__/
 # willow: SideStore made ready for the prefix, and the port's own source of applications
 !/tools/sidestore.py
 !/tools/store/
+# willow: iOS's LZBITMAP files on Windows, for ios165/unpack-windows.py (its zbm.dll is built by build.sh)
+!/tools/unzbm/
+/tools/unzbm/zbm.dll
 
 /userland/*
 !/userland/build.sh
