@@ -34,7 +34,7 @@ fork of. You do not need them.
 | Sileo, TrollStore | ✅ | rootless Procursus under `/var/jb` |
 | Wi-Fi | ✅ | WCN3990: networks and password in iOS's Settings, joins by itself after a restart. WPA2-PSK with AES only: no WPA3-only, no open networks ([below](#wi-fi)) |
 | Settings > HackiOS Willow | ✅ | performance profiles, battery details and history, logs of earlier starts, the USB switch |
-| Back camera, 8 Mpix (OV8856) | ⚠️ | live picture in iOS's own Camera app, 1632×1224 at 30 frames a second; **photos are not saved reliably yet**, Live Photo does not work ([docs/willowcam.md](docs/willowcam.md)) |
+| Back camera, 8 Mpix (OV8856) | ⚠️ | live picture and photos in iOS's own Camera app: 1632×1224 at 30 frames a second, a photo is that frame enlarged to 4032×3024 and saved as JPEG; HEIC is slow (6 s), Live Photo does not work ([docs/willowcam.md](docs/willowcam.md)) |
 | Bluetooth | ❌ | |
 | SIM, calls, mobile data | ❌ | the modem runs, nothing on our side talks to it |
 | Apps that need Metal or OpenGL ES | ❌ | games and everything made with Flutter stay blank or stop |
@@ -237,7 +237,7 @@ Inc. iOS, iPhone and Apple are trademarks of Apple Inc.
 ## Po polsku
 
 iOS 16.5 na Redmi Note 8T: startuje z pamięci telefonu, bez komputera. Działają: ekran, dotyk, przyciski,
-GPU, jasność, bateria, wibracje, Wi-Fi, Safari, Sileo i TrollStore. Tylny aparat 8 Mpix daje podgląd w systemowym
-Aparacie, ale zdjęcia jeszcze nie zapisują się pewnie. Nie działają: SIM, dźwięk, Bluetooth, pozostałe aparaty i gry. Instalacja **usuwa Androida**. Instrukcja jest wyżej, w części
+GPU, jasność, bateria, wibracje, Wi-Fi, Safari, Sileo i TrollStore. Tylny aparat 8 Mpix daje podgląd i zapisuje zdjęcia
+w systemowym Aparacie (bez Live Photo). Nie działają: SIM, dźwięk, Bluetooth, pozostałe aparaty i gry. Instalacja **usuwa Androida**. Instrukcja jest wyżej, w części
 [Installing](#installing). Wszystko jest w gałęzi `willow`; pozostałe gałęzie pochodzą z projektu
 HackiOS, z którego to repozytorium jest forkiem.

@@ -1,7 +1,7 @@
-Built 2026-12-16 from this tree (willow: kernel with Wi-Fi, ath10k built in, iOS's data on the flash, and the OV8856 camera; loader that darkens the charging screen; the willow UEFI and BootShim as flashed).
+Built 2026-12-16 from this tree (willow: kernel with Wi-Fi, ath10k built in, iOS's data on the flash, and the OV8856 camera; loader that darkens the charging screen and says there is a camera; the willow UEFI and BootShim as flashed).
 
-30f98c3d657790358ba132bb5eb66cd74c220960a25869638a0c478832bfe452  prebuilt/mach.development.bcm2837
-1b2715167fb7baa42edb0ce670228f5b141bc7bd154682d637fc7622bec7727f  prebuilt/loader.efi
+7dcf95ca94501696b0b8a6de828379e568b94507f332cdde92440e322797a22b  prebuilt/mach.development.bcm2837
+27ededf2a291a758c855073d009b424f08d73059d9e9fd2730e61b3157ce2bca  prebuilt/loader.efi
 c25b95de00e4b2dffa5e1ede1810ff80e29b61f6cc39dc1ae2286620902acd20  prebuilt/uefi/BootShim.bin
 803d4206e371d03cdc75bb44f3544d7a42715ed14d0ccb582798319c08064baf  prebuilt/uefi/BootShim_willow.bin
 d1c0c4a33fb10cda3e034b09e082fdd8fd68465405c883143f21286972ac21ec  prebuilt/uefi/SILICIUM_UEFI.fd
