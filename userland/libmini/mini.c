@@ -168,6 +168,36 @@ mount(const char *type, const char *dir, int flags, void *data)
 }
 
 int
+unmount(const char *dir, int flags)
+{
+	return (int)SC(SYS_unmount, dir, flags, 0, 0, 0, 0);
+}
+
+void
+sync(void)
+{
+	(void)SC(SYS_sync, 0, 0, 0, 0, 0, 0);
+}
+
+/* struct statfs as statfs64() fills it in: 2168 bytes, the type's name at 72 */
+int
+filesystem_of(const char *path, char type[16])
+{
+	static union {
+		char bytes[2168];
+		uint64_t aligned;
+	} fs;
+
+	type[0] = 0;
+	if (SC(SYS_statfs64, path, &fs, 0, 0, 0, 0) != 0) {
+		return -1;
+	}
+	memcpy(type, fs.bytes + 72, 16);
+	type[15] = 0;
+	return 0;
+}
+
+int
 mkdir(const char *path, int mode)
 {
 	return (int)SC(SYS_mkdir, path, mode, 0, 0, 0, 0);

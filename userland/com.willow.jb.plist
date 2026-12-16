@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.willow.jb</string>
+	<!-- the package manager's prefix, once per boot (tools/mk-jb.sh writes prep.sh): the "firmware"
+	     package in dpkg's database, the prefix's users, and Sileo.app registered with LaunchServices
+	     (uicache, retried in the background for two minutes while SpringBoard comes up). Without the
+	     prefix (/var/jb empty) the program is not there and the job ends at once. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/var/jb/bin/sh</string>
+		<string>/var/jb/prep.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- prep.sh leaves its uicache retries running in the background: they are to outlive it -->
+	<key>AbandonProcessGroup</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

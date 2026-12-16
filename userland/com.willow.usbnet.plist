@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.willow.usbnet</string>
+	<!-- the internet over the USB cable: with the PC's connection shared to the phone's adapter
+	     (Windows ICS, 192.168.137.1), configd's IPConfiguration takes en0 by DHCP and the rest of iOS (the default route,
+	     DNS through mDNSResponder, reachability) follows from its service.
+	     It waits for en0 to have rcon's 169.254.20.20 first (the interface is there then); DHCP
+	     replaces that address, and tools/willow.py finds the phone by its MAC instead. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/net_test</string>
+		<string>waitaddr</string>
+		<string>en0</string>
+		<string>600</string>
+		<string>dhcp</string>
+		<string>en0</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>
