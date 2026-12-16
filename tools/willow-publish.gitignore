@@ -56,6 +56,7 @@ __pycache__/
 /prebuilt/uefi/orig_shim.*
 /prebuilt/uefi/Mu-ginkgo_4GB.img
 /tools/*.exe
+/tools/unzbm/zbm.dll
 /willow/out/
 
 /qemu/*
