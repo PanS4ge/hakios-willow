@@ -82,13 +82,10 @@ Redmi Note 8T with 4 GB of RAM and 128 GB of storage. These are the places where
    `xnuloader/loader.c`); whether they are the same on every phone is not known. With other values you have to change
    them in the loader, in the kernel (`ufs_stores` in `xnu/files/bsd/dev/redwood_ufs.c`) and in `willow-disk.sh`, and
    build both again.
-2. **Unpacking iOS on Windows needs a tool that is not in this repository yet**: `tools/unzbm`, for the files Apple
-   compressed with LZBITMAP. `ios165/unpack-windows.py` (step 3) stops without it. On Linux `ios165/fetch.sh` does all
-   of step 3 and builds its own decompressor from the source in `xnu-deps/build/lzbitmap`.
-3. **The steps below give a slow interface, drawn by the processor.** To have the GPU draw it you also need the
+2. **The steps below give a slow interface, drawn by the processor.** To have the GPU draw it you also need the
    OpenGL ES library in `gl-willow/`. It is not in this repository and has to be built on Linux:
    `tools/mk-mesa.sh`, then `tools/mk-willow-gl.sh` (see [Building](#building)).
-4. **The first start on empty volumes has not been tried** (see [step 7](#7-first-start)).
+3. **The first start on empty volumes has not been tried** (see [step 7](#7-first-start)).
 
 ### 1. Back up the phone's own partitions
 
@@ -117,13 +114,14 @@ cd ios165
 python fetch-from-ipsw.py 096-04088-077.dmg rootfs.dmg        # the root filesystem, 4.7 GB
 python fetch-from-ipsw.py 096-04666-078.dmg cryptex-os.dmg    # the OS cryptex, 2.7 GB
 python fetch-from-ipsw.py 096-03536-083.dmg cryptex-app.dmg   # the App cryptex (Safari and others)
+bash ../tools/unzbm/build.sh                                  # the decompressor for Apple's LZBITMAP (LLVM), once
 python unpack-windows.py
 cd ..
 ```
 
 `fetch-from-ipsw.py` reads only these three disk images out of Apple's IPSW and resumes broken downloads.
-`unpack-windows.py` needs 7-Zip and `tools/unzbm`, a decompressor for Apple's LZBITMAP that is **not in this
-repository yet** ([what to do instead](#read-this-before-you-start)).
+`unpack-windows.py` needs 7-Zip, and `tools/unzbm` for the files Apple compressed with LZBITMAP, which 7-Zip leaves
+empty. On Linux `ios165/fetch.sh` does the whole step.
 
 ### 4. Take the phone's firmware
 
@@ -256,6 +254,7 @@ stock device tree.
   license: [prebuilt/NOTICES.md](prebuilt/NOTICES.md).
 - The willow port: first commits by Floppik; continued by [PanS4ge](https://github.com/PanS4ge), with
   code written together with Claude (Anthropic).
+- `tools/unzbm` uses [libzbitmap](https://github.com/eafer/libzbitmap) by Ernesto A. Fernández (Corellium), MIT.
 - Also used: [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) (UEFI), OrangeFox, Mesa,
   Procursus, Sileo, TrollStore.
 
@@ -269,12 +268,11 @@ GPU, jasność, bateria, wibracje, Wi-Fi, Safari, Sileo i TrollStore. Tylny apar
 w systemowym Aparacie (bez Live Photo). Nie działają: SIM, dźwięk, Bluetooth, pozostałe aparaty i gry. Instalacja **usuwa Androida**. Instrukcja jest wyżej, w części
 [Installing](#installing).
 
-**Zanim zaczniesz:** nikt jeszcze nie przeszedł tej instrukcji od początku do końca na innym telefonie. Cztery miejsca,
+**Zanim zaczniesz:** nikt jeszcze nie przeszedł tej instrukcji od początku do końca na innym telefonie. Trzy miejsca,
 w których można utknąć:
 - partycja `userdata` musi być taka sama jak na telefonie, na którym to powstało (4 GB RAM, 128 GB pamięci). Na wersji
   64 GB zapis danych się nie uda bez przebudowania loadera i jądra. Sprawdź to przed kasowaniem, komenda jest w
   [Read this before you start](#read-this-before-you-start);
-- do rozpakowania iOS na Windowsie brakuje w repozytorium narzędzia `tools/unzbm`. Na Linuksie robi to `ios165/fetch.sh`;
 - same główne kroki dają wolny interfejs rysowany procesorem. Bibliotekę dla GPU trzeba zbudować osobno na Linuksie;
 - pierwszy start na pustych partycjach nie był sprawdzony.
 
