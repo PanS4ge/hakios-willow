@@ -64,6 +64,32 @@ This takes an afternoon and some care. It was done on Windows; the commands belo
 `boot`, `system`, the files in `/cache/EFI`, and `userdata` from 8 GiB on (iOS's data).
 Android and its data are gone afterwards. To go back, flash a MIUI fastboot ROM with Xiaomi's flash tool.
 
+### Read this before you start
+
+**Nobody has followed this guide from beginning to end on another phone yet.** All of it was done step by step on one
+Redmi Note 8T with 4 GB of RAM and 128 GB of storage. These are the places where you may get stuck:
+
+1. **Your `userdata` partition has to be the same as on that phone.** The loader, the kernel and `tools/willow-disk.sh`
+   all have its place and size written into them, so that they never write anywhere else. On a 64 GB phone, or with
+   another partition table, they refuse, and iOS cannot keep anything on the flash. Check it in OrangeFox before
+   you erase anything:
+
+   ```bash
+   adb shell 'cd /sys/class/block/$(basename $(readlink -f /dev/block/by-name/userdata)) && cat start size'
+   ```
+
+   It has to print `19496960` and `224788447`. The loader compares the partition's GUIDs too (`willow_var_store` in
+   `xnuloader/loader.c`); whether they are the same on every phone is not known. With other values you have to change
+   them in the loader, in the kernel (`ufs_stores` in `xnu/files/bsd/dev/redwood_ufs.c`) and in `willow-disk.sh`, and
+   build both again.
+2. **Unpacking iOS on Windows needs a tool that is not in this repository yet**: `tools/unzbm`, for the files Apple
+   compressed with LZBITMAP. `ios165/unpack-windows.py` (step 3) stops without it. On Linux `ios165/fetch.sh` does all
+   of step 3 and builds its own decompressor from the source in `xnu-deps/build/lzbitmap`.
+3. **The steps below give a slow interface, drawn by the processor.** To have the GPU draw it you also need the
+   OpenGL ES library in `gl-willow/`. It is not in this repository and has to be built on Linux:
+   `tools/mk-mesa.sh`, then `tools/mk-willow-gl.sh` (see [Building](#building)).
+4. **The first start on empty volumes has not been tried** (see [step 7](#7-first-start)).
+
 ### 1. Back up the phone's own partitions
 
 Boot into OrangeFox, connect the cable, and keep these files somewhere safe and private. `persist`,
@@ -96,7 +122,8 @@ cd ..
 ```
 
 `fetch-from-ipsw.py` reads only these three disk images out of Apple's IPSW and resumes broken downloads.
-`unpack-windows.py` explains in its header what it needs (7-Zip, and a decompressor for Apple's LZBITMAP).
+`unpack-windows.py` needs 7-Zip and `tools/unzbm`, a decompressor for Apple's LZBITMAP that is **not in this
+repository yet** ([what to do instead](#read-this-before-you-start)).
 
 ### 4. Take the phone's firmware
 
@@ -112,8 +139,9 @@ adb pull /vendor/firmware/novatek_ts_ebbg_fw.bin fw-touch/novatek_ts_fw.bin
 
 The touch firmware depends on the panel your phone has. `novatek_ts_ebbg_fw.bin` is right for the
 Shenchao/EBBG panel. Other phones may need `novatek_ts_tianma_fw.bin`: compare
-`adb shell cat /proc/nvt_fw_version` under Android with the files' versions. Without `fw-a610`
-the UI is drawn by the CPU (slower). Without the touch firmware there is no touch.
+`adb shell cat /proc/nvt_fw_version` under Android with the files' versions. Without `fw-a610`, or without
+`gl-willow` (see [above](#read-this-before-you-start)), the UI is drawn by the CPU (slower). Without the touch
+firmware there is no touch.
 
 For the camera, the sensor's register table is made from Linux's driver (GPL-2.0, so it is not in here). Without
 it the Camera app has no picture:
@@ -190,8 +218,8 @@ Boot argument: `mss_step=14`. Details: [docs/PLAN-willow-reszta.md](docs/PLAN-wi
   to `prebuilt/`. The port's kernel files are in `xnu/files/`.
 - **Loader**: on Windows, with LLVM: `PATH="/c/Program Files/LLVM/bin:$PATH" bash xnuloader/build.sh`.
   `python tools/render_menu.py out/menu` draws the menu to PNG files without a phone.
-- **OpenGL ES** (optional, for the GPU-drawn UI): Mesa with `tools/mk-mesa.sh` and the bridge from
-  `userland/src/eagl.c`, both on Linux, into `gl-willow/`.
+- **OpenGL ES** (optional, but without it the processor draws the UI, which is slow): Mesa with `tools/mk-mesa.sh` and
+  the bridge from `userland/src/eagl.c` with `tools/mk-willow-gl.sh`, both on Linux, into `gl-willow/`.
 - **The audio plug-in** (optional, it carries iOS's haptics to the vibrator): `userland/src/audio_plugin.c`,
   built as a bundle with the iOS SDK, into `audio-willow/RedwoodAudio`.
 - **willow's programs for iOS** (the Settings page, `willowd`, the store's helper; ready-made in `prebuilt/userland`):
@@ -239,5 +267,16 @@ Inc. iOS, iPhone and Apple are trademarks of Apple Inc.
 iOS 16.5 na Redmi Note 8T: startuje z pamięci telefonu, bez komputera. Działają: ekran, dotyk, przyciski,
 GPU, jasność, bateria, wibracje, Wi-Fi, Safari, Sileo i TrollStore. Tylny aparat 8 Mpix daje podgląd i zapisuje zdjęcia
 w systemowym Aparacie (bez Live Photo). Nie działają: SIM, dźwięk, Bluetooth, pozostałe aparaty i gry. Instalacja **usuwa Androida**. Instrukcja jest wyżej, w części
-[Installing](#installing). Wszystko jest w gałęzi `willow`; pozostałe gałęzie pochodzą z projektu
+[Installing](#installing).
+
+**Zanim zaczniesz:** nikt jeszcze nie przeszedł tej instrukcji od początku do końca na innym telefonie. Cztery miejsca,
+w których można utknąć:
+- partycja `userdata` musi być taka sama jak na telefonie, na którym to powstało (4 GB RAM, 128 GB pamięci). Na wersji
+  64 GB zapis danych się nie uda bez przebudowania loadera i jądra. Sprawdź to przed kasowaniem, komenda jest w
+  [Read this before you start](#read-this-before-you-start);
+- do rozpakowania iOS na Windowsie brakuje w repozytorium narzędzia `tools/unzbm`. Na Linuksie robi to `ios165/fetch.sh`;
+- same główne kroki dają wolny interfejs rysowany procesorem. Bibliotekę dla GPU trzeba zbudować osobno na Linuksie;
+- pierwszy start na pustych partycjach nie był sprawdzony.
+
+Wszystko jest w gałęzi `willow`; pozostałe gałęzie pochodzą z projektu
 HackiOS, z którego to repozytorium jest forkiem.
