@@ -96,6 +96,7 @@ struct lx_radio {
 	struct ieee80211_sta *sta;		/* its access point, as the driver knows it */
 	void *sta_memory;
 	struct ieee80211_chanctx_conf *channel;
+	bool channel_taken;			/* the driver has been given it for the interface, and has not refused */
 	struct cfg80211_bss bss;		/* what the driver may ask of the access point's beacon */
 	struct cfg80211_bss_ies bss_elements;
 	volatile int answer;
@@ -127,6 +128,17 @@ struct lx_radio {
 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
 	unsigned long long joined_at;		/* nanoseconds */
 };
+
+/*
+ * What comes first in a join: mac80211 has the driver take the channel and then makes the access point
+ * known to it. The WCN3990's firmware (WLAN.HL.3) starts no interface that has no peer yet, so for
+ * ath10k it is the other way round, and the same on the way out (as Qualcomm's own driver has it).
+ */
+#ifdef LX_ATH10K
+#define PEER_FIRST	true
+#else
+#define PEER_FIRST	false
+#endif
 
 static struct lx_radio *the_radio;
 static const uint8_t no_network[ETH_ALEN];	/* the address of the network an interface has joined, while it has joined none */
@@ -338,6 +350,12 @@ linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy, struct linuxkpi_iee
 	return (0);
 }
 
+struct linuxkpi_ieee80211_regdomain *
+lkpi_get_linuxkpi_ieee80211_regdomain(size_t rules)
+{
+	return (kzalloc(sizeof(struct linuxkpi_ieee80211_regdomain) + rules * sizeof(struct ieee80211_reg_rule), GFP_KERNEL));
+}
+
 /* IEEE 802.11-2020, Annex E: a channel's centre, in MHz */
 uint32_t
 linuxkpi_ieee80211_channel_to_frequency(uint32_t channel, enum nl80211_band band)
@@ -478,6 +496,67 @@ linuxkpi_ieee80211_stop_queues(struct ieee80211_hw *hw)
 void
 linuxkpi_ieee80211_handle_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *queue)
 {
+}
+
+void
+linuxkpi_ieee80211_wake_queue(struct ieee80211_hw *hw, int queue)
+{
+}
+
+void
+linuxkpi_ieee80211_stop_queue(struct ieee80211_hw *hw, int queue)
+{
+}
+
+struct ieee80211_txq *
+linuxkpi_ieee80211_next_txq(struct ieee80211_hw *hw, uint8_t class)
+{
+	return (NULL);
+}
+
+void
+linuxkpi_ieee80211_schedule_txq(struct ieee80211_hw *hw, struct ieee80211_txq *queue, bool without_packets)
+{
+}
+
+void
+linuxkpi_ieee80211_txq_schedule_start(struct ieee80211_hw *hw, uint8_t class)
+{
+}
+
+struct sk_buff *
+linuxkpi_ieee80211_tx_dequeue(struct ieee80211_hw *hw, struct ieee80211_txq *queue)
+{
+	return (NULL);
+}
+
+void
+linuxkpi_ieee80211_txq_get_depth(struct ieee80211_txq *queue, unsigned long *frames, unsigned long *bytes)
+{
+	if (frames != NULL) {
+		*frames = 0;
+	}
+	if (bytes != NULL) {
+		*bytes = 0;
+	}
+}
+
+/* (what a rate comes to is for people to read, and nobody asks) */
+uint32_t
+linuxkpi_cfg80211_calculate_bitrate(struct rate_info *rate)
+{
+	return (0);
+}
+
+const uint8_t rfc1042_header[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
+
+/* The traffic class of a data frame: in its QoS field, where it has one (IEEE 802.11-2020, 9.2.4.5). */
+uint8_t
+linuxkpi_ieee80211_get_tid(struct ieee80211_hdr *header, bool ours)
+{
+	const uint8_t *f = (const uint8_t *)header;
+
+	return ((f[0] & 0x8c) == 0x88 ? f[(f[1] & 3) == 3 ? 30 : 24] & 15 : 0);
 }
 
 void
@@ -873,6 +952,9 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 		return;
 	} else if (f[0] == 0xc0 || f[0] == 0xa0) {	/* the access point shows us the door: with a reason */
 		status = f[24] | f[25] << 8;
+		if (!radio->joined && (status == 6 || status == 7)) {
+			return;		/* "not authenticated/associated with me": said to frames of the time before this join */
+		}
 		answer = ANSWER_GONE;
 		lx_tell("lx: THE ACCESS POINT %s US, reason %u\n", f[0] == 0xc0 ? "DEAUTHENTICATES" : "DISASSOCIATES", status);
 		if (radio->joined) {
@@ -1447,6 +1529,22 @@ bss_changed(struct lx_radio *radio, u64 what)
 	mutex_unlock(&radio->wiphy->mtx);
 }
 
+/* The interface put on the channel of the network that is joined: the firmware tunes the radio to it. */
+static int
+channel_take(struct lx_radio *radio)
+{
+	struct ieee80211_vif *vif = radio->vif;
+	int ret;
+
+	mutex_lock(&radio->wiphy->mtx);
+	vif->bss_conf.chanctx_conf = radio->channel;
+	ret = radio->ops->assign_vif_chanctx(&radio->hw, vif, &vif->bss_conf, radio->channel);
+	mutex_unlock(&radio->wiphy->mtx);
+	radio->channel_taken = ret == 0;
+	lx_tell("lx: the channel is taken, %u MHz wide around %u MHz: %d\n", radio->width, radio->channel->def.center_freq1, ret);
+	return (ret);
+}
+
 /* Everything a join has made, undone in mac80211's order; as far as it got. */
 static void
 station_leave(struct lx_radio *radio)
@@ -1478,7 +1576,7 @@ station_leave(struct lx_radio *radio)
 	key_drop(radio, &radio->group_key, false);
 	key_drop(radio, &radio->pairwise_key, true);
 	explicit_bzero(&radio->wpa, sizeof(radio->wpa));
-	for (; radio->sta != NULL && state > IEEE80211_STA_NOTEXIST; state--) {
+	for (; radio->sta != NULL && state > (PEER_FIRST ? IEEE80211_STA_NONE : IEEE80211_STA_NOTEXIST); state--) {
 		station_state(radio, state, state - 1);
 	}
 	if (vif != NULL && vif->cfg.assoc) {
@@ -1488,12 +1586,18 @@ station_leave(struct lx_radio *radio)
 	}
 	if (radio->channel != NULL) {
 		mutex_lock(&hw->wiphy->mtx);
-		radio->ops->unassign_vif_chanctx(hw, vif, &vif->bss_conf, radio->channel);
+		if (radio->channel_taken) {
+			radio->ops->unassign_vif_chanctx(hw, vif, &vif->bss_conf, radio->channel);
+			radio->channel_taken = false;
+		}
 		vif->bss_conf.chanctx_conf = NULL;
 		radio->ops->remove_chanctx(hw, radio->channel);
 		mutex_unlock(&hw->wiphy->mtx);
 		kfree(radio->channel);
 		radio->channel = NULL;
+	}
+	if (PEER_FIRST && radio->sta != NULL && state == IEEE80211_STA_NONE) {
+		station_state(radio, IEEE80211_STA_NONE, IEEE80211_STA_NOTEXIST);
 	}
 	if (vif != NULL) {
 		vif->bss_conf.bssid = no_network;
@@ -1687,13 +1791,15 @@ station_join(struct lx_radio *radio, const struct redwood_sta_join *what)
 	vif->bss_conf.chanreq.oper = radio->channel->def;
 	mutex_lock(&hw->wiphy->mtx);
 	ret = radio->ops->add_chanctx(hw, radio->channel);
-	if (ret == 0) {
-		vif->bss_conf.chanctx_conf = radio->channel;
-		ret = radio->ops->assign_vif_chanctx(hw, vif, &vif->bss_conf, radio->channel);
-	}
 	mutex_unlock(&hw->wiphy->mtx);
-	lx_tell("lx: the channel is taken, %u MHz wide around %u MHz: %d\n", radio->width, radio->channel->def.center_freq1, ret);
 	if (ret != 0) {
+		kfree(radio->channel);
+		radio->channel = NULL;
+	} else if (!PEER_FIRST) {
+		ret = channel_take(radio);
+	}
+	if (ret != 0) {
+		lx_tell("lx: THE DRIVER DOES NOT TAKE THE CHANNEL: %d\n", ret);
 		error = -ret;
 		goto out;
 	}
@@ -1714,6 +1820,10 @@ station_join(struct lx_radio *radio, const struct redwood_sta_join *what)
 		goto out;
 	}
 	radio->reached = IEEE80211_STA_NONE;
+	if (PEER_FIRST && (ret = channel_take(radio)) != 0) {
+		error = -ret;
+		goto out;
+	}
 
 	/* authentication, of the kind that asks nothing ("open system": the passphrase is proved in the handshake) */
 	for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {

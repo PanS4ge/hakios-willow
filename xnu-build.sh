@@ -2,9 +2,11 @@
 # Build XNU for redwood on Linux. Extra make args are passed through.
 source "$(dirname "${BASH_SOURCE[0]}")/xnu-env.sh"
 cd "$XNU_SRC" || exit 1
-# The Wi-Fi driver's object (tools/mk-ath11k.sh) is linked into the kernel when it is there; make
-# does not see it change, so the linked kernel is thrown away when it has.
-LX=$XNUDEPS/build/ath11k/out/ath11k.o
+# The Wi-Fi driver's object is linked into the kernel when it is there: the Redmi Note 8T's
+# (tools/mk-ath10k.sh), else the POCO X5 Pro's (tools/mk-ath11k.sh). make does not see it change, so
+# the linked kernel is thrown away when it has.
+LX=$XNUDEPS/build/ath10k/out/ath10k.o
+[ -f "$LX" ] || LX=$XNUDEPS/build/ath11k/out/ath11k.o
 STAMP=BUILD/obj/redwood-objects
 if [ -f "$LX" ]; then now="$LX $(stat -c %Y "$LX")"; else LX= now=; fi
 if [ -d BUILD/obj ] && [ "$(cat $STAMP 2>/dev/null)" != "$now" ]; then

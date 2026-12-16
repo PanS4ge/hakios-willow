@@ -12,6 +12,7 @@
  * Linux's msm_lmh_dcvs.c reads the frequency cap it imposes at +0x704 and the floor at +0x3c0).
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -35,6 +36,7 @@ extern void thread_set_thread_name(thread_t th, const char *name);
 static int say(const char *format, ...) __printflike(1, 2);
 static bool cpu_governing;                      /* willow: cpu_thread asks for both clusters' rows */
 static uint32_t gold_top_row = 6;               /* osm_gold */
+static uint32_t gold_cpus;                      /* willow: which of the kernel's processors are Gold's, by bit */
 static void measure_cores(const char *when);
 
 /* every line to the loader's log as well */
@@ -269,7 +271,10 @@ osm_gold_thread(void *parameter, __unused wait_result_t result)
 		}
 		thread_bind(processor);
 		thread_block(THREAD_CONTINUE_NULL);
-		gold += ((__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff) == 1;
+		if (((__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff) == 1) {
+			gold++;
+			gold_cpus |= 1u << cpu;
+		}
 	}
 	thread_bind(PROCESSOR_NULL);
 	thread_block(THREAD_CONTINUE_NULL);
@@ -317,7 +322,18 @@ osm_gold_thread(void *parameter, __unused wait_result_t result)
  *   - Gold: its highest row not faster than Silver's, at least row 1 (row 0 is its 300 MHz GPLL0
  *     source, which it may not leave again); its top (osm_gold) when Silver is at its top on a charger.
  * The OSM sets each row's voltage itself (the table's second word), as for Linux's clk-cpu-osm.
- * kern.redwood.willow_cpu: 0 this (default); 1 the top always (as before); 2 the battery cap always.
+ * kern.redwood.willow_cpu, the governor (2026-12-16; iOS's Settings > Willow writes it):
+ *   0  by load, as above (default)
+ *   1  the top always
+ *   2  by load, but never above the battery's cap, also on a charger
+ *   3  saving: one row at a time and only when nearly full, down as soon as half is enough, 1017 MHz at most
+ *   4  careful: one row at a time both ways
+ *   5  smooth: up early, down late, never below 1017 MHz while the screen is on
+ * kern.redwood.willow_lowpower 1 (iOS's Low Power Mode, passed on by userland/src/willowd.c): 1305 MHz at most.
+ * kern.redwood.willow_touch_boost 1 (default): a finger put down takes the cores to the cap for 250 ms at
+ * once, instead of after the first busy 100 ms.
+ * kern.redwood.willow_dark_cores 1 (default): with the screen off the scheduler is told to leave Gold alone
+ * (as Apple's own performance controller does it): what little there is runs on Silver, and Gold sleeps.
  * Read: willow_cpu_mhz, willow_cpu_gold_mhz, willow_cpu_busy (%), willow_cpu_changes.
  */
 extern int willow_display_is_dark(void);       /* redwood_battery.c */
@@ -333,11 +349,11 @@ static int cpu_mode, cpu_battery_mhz = 1420, cpu_dark_mhz = 1018;
 static int cpu_silver_mhz, cpu_gold_mhz, cpu_busy = -1;
 static uint64_t cpu_changes;
 
-SYSCTL_INT(_kern_redwood, OID_AUTO, willow_cpu, CTLFLAG_RW | CTLFLAG_LOCKED, &cpu_mode, 0,
-    "the cores' speed: 0 by load, screen and charger; 1 the top always; 2 the battery cap always");
-SYSCTL_INT(_kern_redwood, OID_AUTO, willow_cpu_battery_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &cpu_battery_mhz, 0,
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_cpu, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &cpu_mode, 0,
+    "the cores' governor: 0 by load; 1 the top; 2 by load under the battery's cap; 3 saving; 4 careful; 5 smooth");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_cpu_battery_mhz, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &cpu_battery_mhz, 0,
     "the cores' cap on battery with the screen on, MHz");
-SYSCTL_INT(_kern_redwood, OID_AUTO, willow_cpu_dark_mhz, CTLFLAG_RW | CTLFLAG_LOCKED, &cpu_dark_mhz, 0,
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_cpu_dark_mhz, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &cpu_dark_mhz, 0,
     "the cores' cap with the screen off, MHz");
 SYSCTL_INT(_kern_redwood, OID_AUTO, willow_cpu_mhz, CTLFLAG_RD | CTLFLAG_LOCKED, &cpu_silver_mhz, 0,
     "the Silver cluster's row now, MHz (0 before the thread starts)");
@@ -347,6 +363,177 @@ SYSCTL_INT(_kern_redwood, OID_AUTO, willow_cpu_busy, CTLFLAG_RD | CTLFLAG_LOCKED
     "how busy the busiest core was in the last look, percent");
 SYSCTL_QUAD(_kern_redwood, OID_AUTO, willow_cpu_changes, CTLFLAG_RD | CTLFLAG_LOCKED, &cpu_changes,
     "how often the rows were changed");
+
+static int cpu_lowpower, cpu_touch_boost = 1, cpu_dark_cores = 1, cpu_parked;
+
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_lowpower, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &cpu_lowpower, 0,
+    "1: iOS's Low Power Mode is on: lower caps for the cores, the GPU and the memory");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_touch_boost, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &cpu_touch_boost, 0,
+    "1: a touch takes the cores to their cap for 250 ms");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_dark_cores, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &cpu_dark_cores, 0,
+    "1: with the screen off only the Silver cores work");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_cpu_parked, CTLFLAG_RD | CTLFLAG_LOCKED, &cpu_parked, 0,
+    "1: the Gold cores are left alone now");
+
+extern void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores);
+
+/* the cores the scheduler may use, by bit (the kernel's numbers); 0 all. A test's way in: root only */
+static int
+sysctl_willow_cores SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static int cores;
+	int error = sysctl_handle_int(oidp, &cores, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		sched_perfcontrol_update_recommended_cores(cores != 0 ? (uint32_t)cores : ~0u);
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_redwood, OID_AUTO, willow_cores, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_willow_cores, "I",
+    "the cores the scheduler may use, a bit each; 0 all of them");
+
+/* ---- a wait that can be cut short: the screen coming on, a touch, the GPU given work ---- */
+
+struct nap {
+	volatile bool asleep;
+};
+static struct nap cpu_nap, power_nap;
+static volatile uint64_t touched_at;            /* mach_absolute_time() of the last finger put down */
+static volatile bool power_at_rest;             /* power_thread has the GPU and the memory slowed down */
+
+static void
+nap_for(struct nap *nap, uint32_t ms)
+{
+	nap->asleep = true;
+	assert_wait_timeout((event_t)nap, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	if (!nap->asleep) {
+		clear_wait(current_thread(), THREAD_AWAKENED);  /* (woken before it slept) */
+	}
+	thread_block(THREAD_CONTINUE_NULL);
+	nap->asleep = false;
+}
+
+static void
+nap_end(struct nap *nap)
+{
+	if (nap->asleep) {
+		nap->asleep = false;
+		thread_wakeup((event_t)nap);
+	}
+}
+
+void willow_touched(void);              /* redwood_novatek.c: a finger is down */
+void willow_display_changed(void);      /* redwood_battery.c: the screen went on or off */
+void willow_power_kick(void);           /* redwood_a610.c: the GPU is given work */
+
+void
+willow_touched(void)
+{
+	touched_at = mach_absolute_time();
+	if (cpu_touch_boost) {
+		nap_end(&cpu_nap);
+		willow_power_kick();
+	}
+}
+
+void
+willow_display_changed(void)
+{
+	touched_at = mach_absolute_time();      /* (the first moment of a screen coming on wants the cores as a touch does) */
+	nap_end(&cpu_nap);
+	nap_end(&power_nap);
+}
+
+void
+willow_power_kick(void)
+{
+	if (power_at_rest) {
+		nap_end(&power_nap);
+	}
+}
+
+static uint64_t
+ms_since(uint64_t then)
+{
+	uint64_t ns;
+
+	if (then == 0) {
+		return ~0ull;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - then, &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+/* how long at each speed, for Settings > Willow: "288 1234.5" a line, MHz and seconds, the slowest first */
+struct spent {
+	uint32_t mhz[12];
+	uint64_t ms[12];
+};
+static struct spent cpu_spent, gpu_spent, ddr_spent;
+
+static void
+spend(struct spent *spent, uint32_t mhz, uint64_t ms)
+{
+	uint32_t i = 0;
+
+	while (i < 11 && spent->mhz[i] != mhz && spent->mhz[i] != 0) {
+		i++;
+	}
+	spent->mhz[i] = mhz;
+	spent->ms[i] += ms;
+}
+
+static int
+sysctl_spent SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg2)
+	const struct spent *spent = arg1;
+	char text[12 * 28];
+	size_t at = 0;
+	uint32_t below = 0;
+
+	text[0] = 0;
+	for (int n = 0; n < 12; n++) {
+		int next = -1;
+
+		for (int i = 0; i < 12; i++) {
+			if (spent->mhz[i] > below && (next < 0 || spent->mhz[i] < spent->mhz[next])) {
+				next = i;
+			}
+		}
+		if (next < 0) {
+			break;
+		}
+		below = spent->mhz[next];
+		at += (size_t)snprintf(text + at, sizeof(text) - at, "%u %llu.%llu\n", below, spent->ms[next] / 1000,
+		    spent->ms[next] / 100 % 10);
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_redwood, OID_AUTO, willow_cpu_spent, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &cpu_spent, 0, sysctl_spent,
+    "A", "how long Silver was at each speed: MHz and seconds, a line each");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, willow_gpu_spent, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_spent, 0, sysctl_spent,
+    "A", "the same for the GPU");
+SYSCTL_PROC(_kern_redwood, OID_AUTO, willow_ddr_spent, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, &ddr_spent, 0, sysctl_spent,
+    "A", "the same for the memory");
+
+/* the governors of kern.redwood.willow_cpu, from 0 */
+static const struct {
+	uint8_t up, down;                       /* percent busy: faster from here on, slower down to here */
+	uint8_t calm;                           /* so many quiet looks before a row down (screen on) */
+	bool jump;                              /* faster: the cap at once, not the next row */
+	uint16_t floor_mhz, cap_mhz;            /* with the screen on; 0 none of its own */
+} governors[] = {
+	{ 60, 30, 3, true, 0, 0 },              /* by load */
+	{ 0, 0, 3, true, 0, 0 },                /* the top */
+	{ 60, 30, 3, true, 0, 0 },              /* by load under the battery's cap */
+	{ 85, 50, 1, false, 0, 1018 },          /* saving */
+	{ 75, 40, 2, false, 0, 0 },             /* careful */
+	{ 40, 15, 10, true, 1018, 0 },          /* smooth */
+};
+#define GOVERNORS               (int)(sizeof(governors) / sizeof(governors[0]))
+#define LOWPOWER_CPU_MHZ        1306
 
 /* a cluster's rows while their frequencies rise (a table ends where they stop), in MHz */
 static uint32_t
@@ -385,7 +572,7 @@ cpu_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	static natural_t last[CPU_CORES_SEEN][CPU_STATE_MAX];
 	uint32_t silver[CPU_ROWS] = { 0 }, gold[CPU_ROWS] = { 0 }, silver_rows, gold_rows, gold_cores, row, gold_row;
-	unsigned said = 0, calm = 0;
+	unsigned said = 0, calm = 0, parks = 0;
 	vm_offset_t osm;
 
 	delay_for_interval(90, NSEC_PER_SEC);
@@ -407,9 +594,12 @@ cpu_thread(__unused void *parameter, __unused wait_result_t result)
 	cpu_governing = true;
 	for (;;) {
 		bool dark = willow_display_is_dark() != 0, charger = willow_on_charger() != 0;
-		int mode = cpu_mode;
-		uint32_t busy = 0, cap, floor, want, gold_want;
-		bool top = mode == 1 || (mode != 2 && charger && !dark);
+		int mode = cpu_mode >= 0 && cpu_mode < GOVERNORS ? cpu_mode : 0;
+		uint32_t busy = 0, cap, floor, want, gold_want, limit;
+		bool lowpower = cpu_lowpower != 0 && mode != 1;
+		bool top = mode == 1 || (mode != 2 && mode != 3 && charger && !dark && !lowpower);
+		bool touched = cpu_touch_boost && !dark && ms_since(touched_at) < 250;
+		bool park;
 
 		for (unsigned cpu = 0; cpu < real_ncpus && cpu < CPU_CORES_SEEN; cpu++) {
 			processor_t processor = cpu_to_processor((int)cpu);
@@ -430,19 +620,27 @@ cpu_thread(__unused void *parameter, __unused wait_result_t result)
 		cpu_busy = (int)busy;
 		if (top) {
 			cap = silver_rows - 1;
-		} else if (dark && mode != 2) {
-			cap = cpu_row_for(silver, silver_rows, cpu_dark_mhz > 0 ? (uint32_t)cpu_dark_mhz : 0);
 		} else {
-			cap = cpu_row_for(silver, silver_rows, cpu_battery_mhz > 0 ? (uint32_t)cpu_battery_mhz : 0);
+			limit = dark && mode != 2 ? (uint32_t)MAX(cpu_dark_mhz, 0) : (uint32_t)MAX(cpu_battery_mhz, 0);
+			if (governors[mode].cap_mhz != 0 && limit > governors[mode].cap_mhz) {
+				limit = governors[mode].cap_mhz;
+			}
+			if (lowpower && limit > LOWPOWER_CPU_MHZ) {
+				limit = LOWPOWER_CPU_MHZ;
+			}
+			cap = cpu_row_for(silver, silver_rows, limit);
 		}
-		floor = dark ? 0 : 1;
+		floor = dark ? 0 : governors[mode].floor_mhz != 0 ? cpu_row_for(silver, silver_rows, governors[mode].floor_mhz) : 1;
 		floor = floor < cap ? floor : cap;
 		want = row;
-		if (mode == 1 || busy >= 60) {
+		if (mode == 1 || touched) {
 			want = cap;
 			calm = 0;
-		} else if (busy <= 30 && row > floor) {
-			if (++calm >= (dark ? 1U : 3U)) {
+		} else if (busy >= governors[mode].up) {
+			want = governors[mode].jump ? cap : row + 1;
+			calm = 0;
+		} else if (busy <= governors[mode].down && row > floor) {
+			if (++calm >= (dark ? 1U : governors[mode].calm)) {
 				want = row - 1;
 				calm = 0;
 			}
@@ -484,14 +682,257 @@ cpu_thread(__unused void *parameter, __unused wait_result_t result)
 		gold_row = gold_want;
 		cpu_silver_mhz = (int)silver[row];
 		cpu_gold_mhz = (int)gold[gold_row];
-		delay_for_interval(dark ? 500 : 100, NSEC_PER_MSEC);
+		/* Gold left alone while the screen is off (not when only Gold is there, and not at the top always) */
+		park = dark && cpu_dark_cores && mode != 1 && gold_cpus != 0 && (gold_cpus & 1) == 0;
+		if (park != (cpu_parked != 0)) {
+			cpu_parked = park;
+			sched_perfcontrol_update_recommended_cores(park ? ~gold_cpus : ~0u);
+			if (parks++ < 6) {
+				printf("willow: cpu: the Gold cores (%#x) are %s\n", gold_cpus, park ? "left alone: the screen is off" : "back");
+			}
+		}
+		{
+			/* at rest with the screen off there is nothing to steer: a look a second and a half is enough */
+			uint64_t began = mach_absolute_time();
+
+			nap_for(&cpu_nap, dark ? (row == 0 && busy <= 30 ? 1500 : 500) : 100);
+			spend(&cpu_spent, silver[row], ms_since(began));
+		}
 	}
+}
+
+/*
+ * ---- willow: the GPU, the memory and the rails by what there is to do (2026-12-16) ----
+ *
+ * Until now they were set once, at the start, and stayed for the whole run, screen off included: the memory
+ * at 1804 MHz, the GPU's clock at 950 MHz, and for it the rails CX and MX, which half the SoC hangs on, at the
+ * top level (416). This thread asks for less when less will do:
+ *
+ *            screen off       on, nothing drawn for a second   the GPU at work or a core half busy
+ *   memory   400 MHz          547 MHz                          1804 MHz (its cap)
+ *   GPU      a third          a third                          2/3 first; then the slowest of 1, 2/3, 1/2 that is enough
+ *   rails    NOM (256)        NOM                              what the GPU's speed needs, NOM at least
+ *
+ * Faster at once (a submission to the GPU ends the thread's wait), slower after a second of quiet. NOM for
+ * the rails and 400 MHz for the memory are what this phone has run on before (a610_mhz=745 and the first runs
+ * with the RPM), so nothing here asks for less than was tried -- unless told to:
+ *
+ *   kern.redwood.willow_gpu         0 by load; 1 the top always; 2 half the speed at most
+ *   kern.redwood.willow_ddr         0 by load; 1 the top always; 2 1017 MHz at most
+ *   kern.redwood.willow_ddr_lit_mhz, ..._dark_mhz        the memory at rest: 547, 400
+ *   kern.redwood.willow_rail        the lowest level asked for: 256 NOM (default), 192 SVS_PLUS, 128 SVS: less
+ *                                   voltage for everything on CX, the storage and the screen's engine included: a trial
+ * Read: willow_gpu_mhz, willow_gpu_busy (%), willow_ddr_mhz, willow_rail_now, willow_power_changes.
+ * Boot-arg willow_power=0: none of it, all at the top as before. If the RPM refuses once, the thread gives up.
+ */
+extern bool willow_rpm_ask(int what, uint32_t value);
+extern uint32_t willow_gpu_divide(uint32_t divisor);
+extern volatile uint64_t willow_gpu_ticks, willow_gpu_asked;
+extern bool a610_kept;
+extern uint32_t a610_gpu_last(void);
+extern bool a610_gpu_done(uint32_t fence);
+
+enum { ASK_DDR, ASK_MX, ASK_CX };
+
+static int gpu_mode, gpu_now_mhz, gpu_busy, ddr_mode, ddr_now_mhz, ddr_lit_mhz = 547, ddr_dark_mhz = 400, rail_floor = 256, rail_now;
+static uint64_t power_changes;
+
+/* what is being done to the phone from the computer (willowd note TEXT): shown in Settings > HackiOS Willow */
+static char willow_note[400];
+SYSCTL_STRING(_kern_redwood, OID_AUTO, willow_note, CTLFLAG_RW | CTLFLAG_LOCKED, willow_note, sizeof(willow_note),
+    "what is being done to the phone from the computer, or nothing");
+
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_gpu, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gpu_mode, 0,
+    "the GPU's governor: 0 by load; 1 the top always; 2 half the speed at most");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_ddr, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &ddr_mode, 0,
+    "the memory's governor: 0 by load; 1 the top always; 2 1017 MHz at most");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_ddr_lit_mhz, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &ddr_lit_mhz, 0,
+    "the memory at rest with the screen on, MHz (300 at least)");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_ddr_dark_mhz, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &ddr_dark_mhz, 0,
+    "the memory with the screen off, MHz (200 at least)");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_rail, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &rail_floor, 0,
+    "the lowest level asked for the rails CX and MX: 256 NOM, 192 SVS_PLUS, 128 SVS");
+extern int willow_gpu_hang;                     /* redwood_a610.c: 1: the next submission never ends (a test of starting the core again) */
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_gpu_hang, CTLFLAG_RW | CTLFLAG_LOCKED, &willow_gpu_hang, 0, "");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_gpu_mhz, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_now_mhz, 0, "the GPU's clock now, MHz (0: not governed)");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_gpu_busy, CTLFLAG_RD | CTLFLAG_LOCKED, &gpu_busy, 0, "how busy the GPU was in the last look, percent");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_ddr_mhz, CTLFLAG_RD | CTLFLAG_LOCKED, &ddr_now_mhz, 0, "the memory's clock as last asked for, MHz");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_rail_now, CTLFLAG_RD | CTLFLAG_LOCKED, &rail_now, 0, "the rails' level as last asked for");
+SYSCTL_QUAD(_kern_redwood, OID_AUTO, willow_power_changes, CTLFLAG_RD | CTLFLAG_LOCKED, &power_changes,
+    "how often the GPU, the memory or the rails were given another speed or level");
+
+/* the memory's speeds, kHz (dt: ddr4-bw-opp-table): the lowest that is at least `mhz' */
+static uint32_t
+ddr_khz_for(int mhz, int least)
+{
+	static const uint32_t speeds[] = { 200000, 300000, 451200, 547200, 681600, 768000, 1017600, 1353600, 1555200, 1804800 };
+	uint32_t want = (uint32_t)(mhz > least ? mhz : least) * 1000;
+
+	if (want == 400000) {
+		return want;                    /* (the one the first runs asked for; the RPM rounds it up itself) */
+	}
+	for (unsigned i = 0; i < sizeof(speeds) / sizeof(speeds[0]); i++) {
+		if (speeds[i] / 1000 * 1000 >= want) {
+			return speeds[i];
+		}
+	}
+	return speeds[sizeof(speeds) / sizeof(speeds[0]) - 1];
+}
+
+/* the level the GPU needs at `mhz' (gpucc-trinket.c's table, as redwood_a610.c), not below the floor */
+static uint32_t
+rail_for(uint32_t mhz)
+{
+	uint32_t level = mhz > 900 ? 416 : mhz > 820 ? 384 : mhz > 745 ? 320 : mhz > 600 ? 256 : mhz > 465 ? 192 : 128;
+	uint32_t floor = rail_floor >= 192 ? (rail_floor >= 256 ? 256 : 192) : 128;
+
+	return level > floor ? level : floor;
+}
+
+static bool
+rails(uint32_t level)
+{
+	/* up: MX first, down: CX first, so that CX is never above it; MX stays at NOM, the GPU's PLL wants it */
+	uint32_t mx = level > 256 ? level : 256;
+	bool good = level > (uint32_t)rail_now ? willow_rpm_ask(ASK_MX, mx) && willow_rpm_ask(ASK_CX, level) :
+	    willow_rpm_ask(ASK_CX, level) && willow_rpm_ask(ASK_MX, mx);
+
+	rail_now = (int)level;
+	return good;
+}
+
+static void
+power_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint32_t divisor = 2, ddr_now = 1804800, top_mhz, calm = 0, said = 0, slower = 0;
+	uint64_t ticks = willow_gpu_ticks, looked = mach_absolute_time();
+	bool gpu, good = true;
+
+	delay_for_interval(95, NSEC_PER_SEC);           /* (after the cores' own: the start at full speed) */
+	PE_parse_boot_argn("ddr_khz", &ddr_now, sizeof(ddr_now));
+	gpu = (top_mhz = willow_gpu_divide(2)) != 0;
+	rail_now = gpu ? (int)rail_for(top_mhz) : 0;
+	gpu_now_mhz = (int)top_mhz;
+	ddr_now_mhz = (int)(ddr_now / 1000);
+	if (!willow_rpm_ask(ASK_DDR, ddr_now)) {
+		printf("willow: power: the RPM does not answer: the memory, the GPU and the rails stay as they are\n");
+		thread_terminate(current_thread());
+		return;
+	}
+	printf("willow: power: the memory (%u MHz), the GPU (%u MHz) and the rails (level %d) by load from now on\n", ddr_now / 1000,
+	    top_mhz, rail_now);
+	while (good) {
+		bool dark = willow_display_is_dark() != 0, lowpower = cpu_lowpower != 0;
+		bool drawing = gpu && (ms_since(willow_gpu_asked) < 1000 || !a610_gpu_done(a610_gpu_last()));
+		uint64_t now = mach_absolute_time(), spent_ms = ms_since(looked), worked = willow_gpu_ticks - ticks;
+		uint32_t want_divisor, want_ddr, want_rail;
+		bool work = drawing || cpu_busy >= 50 || (cpu_touch_boost && !dark && ms_since(touched_at) < 250);
+
+		ticks += worked;
+		looked = now;
+		gpu_busy = spent_ms > 0 ? (int)(worked / 192 / spent_ms) : 0;   /* 19200 ticks a ms would be 100 percent */
+		gpu_busy = gpu_busy > 100 ? 100 : gpu_busy;
+		if (gpu) {
+			spend(&gpu_spent, (uint32_t)gpu_now_mhz, spent_ms);
+		}
+		spend(&ddr_spent, (uint32_t)ddr_now_mhz, spent_ms);
+
+		/* the GPU */
+		if (!gpu) {
+			want_divisor = 2;
+		} else if (gpu_mode == 1) {
+			want_divisor = 2;
+		} else if (!drawing) {
+			want_divisor = 6;
+			slower = 0;
+		} else {
+			uint32_t fastest = gpu_mode == 2 || lowpower ? 4 : 2;
+
+			want_divisor = divisor;
+			if (divisor > 4) {
+				/*
+				 * Out of its rest: two thirds, the most that the rails at NOM carry. A clock's minute or a
+				 * cursor needs no more; what does is seen at the next look, 100 ms on.
+				 */
+				want_divisor = 3;
+				slower = 0;
+			} else if (gpu_busy >= 75) {
+				want_divisor = fastest;
+				slower = 0;
+			} else if (divisor < 4 && (uint32_t)gpu_busy * (divisor + 1) / divisor <= 60) {
+				if (++slower >= 5) {                    /* half a second in which the next one would have done */
+					want_divisor = divisor + 1;
+					slower = 0;
+				}
+			} else {
+				slower = 0;
+			}
+			want_divisor = want_divisor < fastest ? fastest : want_divisor;
+		}
+
+		/* the memory */
+		if (ddr_mode == 1) {
+			want_ddr = ddr_khz_for(1804, 0);
+		} else if (work) {
+			want_ddr = ddr_khz_for(ddr_mode == 2 || lowpower || dark ? 1017 : 1804, 0);
+		} else {
+			want_ddr = dark ? ddr_khz_for(ddr_dark_mhz, 200) : ddr_khz_for(ddr_lit_mhz, 300);
+		}
+
+		/* slower only after a second in which it would have been enough (with the screen off at once) */
+		if ((want_ddr < ddr_now || want_divisor > divisor) && !dark) {
+			if (++calm < 10 && !work) {
+				want_ddr = want_ddr < ddr_now ? ddr_now : want_ddr;
+				want_divisor = want_divisor > divisor ? divisor : want_divisor;
+			}
+		} else {
+			calm = 0;
+		}
+		want_rail = gpu ? rail_for(2 * top_mhz / want_divisor) : 0;
+
+		if (want_divisor != divisor || want_ddr != ddr_now || (gpu && want_rail != (uint32_t)rail_now)) {
+			calm = 0;
+			power_changes++;
+			if (gpu && want_rail > (uint32_t)rail_now) {
+				good = rails(want_rail);
+			}
+			if (good && want_ddr != ddr_now) {
+				good = willow_rpm_ask(ASK_DDR, want_ddr);
+			}
+			if (good && gpu && want_divisor != divisor) {
+				good = willow_gpu_divide(want_divisor) != 0;
+			}
+			if (good && gpu && want_rail < (uint32_t)rail_now) {
+				good = rails(want_rail);
+			}
+			divisor = want_divisor;
+			ddr_now = want_ddr;
+			gpu_now_mhz = gpu ? (int)(2 * top_mhz / divisor) : 0;
+			ddr_now_mhz = (int)(ddr_now / 1000);
+			if (said++ < 12) {
+				printf("willow: power: screen %s%s: memory %u MHz, GPU %d MHz (%d%% busy), rails %d\n", dark ? "off" : "on",
+				    work ? ", at work" : "", ddr_now / 1000, gpu_now_mhz, gpu_busy, rail_now);
+			}
+		}
+		power_at_rest = !drawing;
+		nap_for(&power_nap, dark && !work ? 2000 : 100 + (work || calm != 0 ? 0 : 200));
+	}
+	printf("willow: power: refused: back to the top, and left alone from now on\n");
+	if (gpu) {
+		(void)rails(rail_for(top_mhz));
+		(void)willow_gpu_divide(2);
+	}
+	(void)willow_rpm_ask(ASK_DDR, 1804800);
+	power_at_rest = false;
+	gpu_now_mhz = (int)top_mhz;
+	ddr_now_mhz = 1804;
+	thread_terminate(current_thread());
 }
 
 void
 redwood_osm_init(void)
 {
-	uint32_t dump = 0, row = 6;
+	uint32_t dump = 0, row = 6, power = 1;
 	char device[16] = "";
 	thread_t thread;
 
@@ -506,6 +947,11 @@ redwood_osm_init(void)
 		/* willow: and the speed by load (cpu_thread), once Gold is up */
 		if (kernel_thread_start(cpu_thread, NULL, &thread) == KERN_SUCCESS) {
 			thread_set_thread_name(thread, "willow: the cores' speed");
+			thread_deallocate(thread);
+		}
+		if ((!PE_parse_boot_argn("willow_power", &power, sizeof(power)) || power != 0) &&
+		    kernel_thread_start(power_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "willow: GPU, memory, rails");
 			thread_deallocate(thread);
 		}
 	}

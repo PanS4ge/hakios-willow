@@ -166,12 +166,40 @@ menu_key(const efi_input_key *key, int *selected)
 	return -1;
 }
 
+/* willow: the battery's line, read again once a second (`again`: drawn even if it was read just now). */
+static void
+menu_battery(int again)
+{
+	static struct menu_battery shown;
+	static uint64_t read_at;
+	uint64_t now = READ_SYSREG(CNTVCT_EL0), freq = READ_SYSREG(CNTFRQ_EL0);
+	struct qg_reading qg = { 0, 0, -1, -1, 0 };
+
+	if (read_at == 0 || now - read_at >= freq) {
+		uint8_t usb = 0, limit = 0;
+
+		read_at = now;
+		shown.there = qg_poll(&qg) && qg.soc_percent >= 0;
+		shown.percent = qg.soc_percent;
+		shown.millivolts = qg.vbat_mv;
+		shown.out_ma = qg.ibat_ma;
+		/* (the PMI632's charger: USBIN's status, bit 4 plugged in; the adaptive input limit, 50 mA a step) */
+		shown.plugged = spmi_read8(0x213, 0x10, &usb) && (usb & 0x10) != 0;
+		shown.input_ma = spmi_read8(0x211, 0x08, &limit) ? limit * 50 : 0;
+		again = 1;
+	}
+	if (again) {
+		menu_paint_battery(&shown);
+	}
+}
+
 /* willow: the language card chosen: English <-> Polish, kept for the next start, the menu drawn again in it. */
 static void
 menu_toggle_language(int selected)
 {
 	willow_lang = willow_lang == WILLOW_LANG_PL ? WILLOW_LANG_EN : WILLOW_LANG_PL;
 	menu_paint_all(selected);
+	menu_battery(1);
 	menu_paint_status(-1, 0);
 	willow_lang_save();
 }
@@ -197,6 +225,7 @@ ios_boot_menu(void)
 		cin->reset(cin, 0);
 	}
 	while (ticks_left > 0) {
+		menu_battery(0);
 		menu_paint_status((ticks_left + 9) / 10, (max_ticks - ticks_left) * 1000 / max_ticks);
 		if (cin != NULL && cin->read_key_stroke != NULL && cin->read_key_stroke(cin, &key) == 0 &&
 		    (key.scan_code != 0 || key.unicode_char != 0)) {
@@ -227,6 +256,7 @@ ios_boot_menu(void)
 				menu_toggle_language(selected);
 			}
 		}
+		menu_battery(0);
 		BS->stall(50000);
 		if (++idle > 200) {
 			return selected == MENU_LANGUAGE ? 0 : selected;        /* (the language card is no way to start: iOS) */

@@ -4,8 +4,9 @@
 #   1. iOS runs (rcon answers over the cable): "reboot recovery" -- the kernel comes back to the loader
 #      with halt=3, the loader sets the PMIC's reboot reason, ABL starts OrangeFox. (Or the phone is in
 #      recovery already.)
-#   2. In OrangeFox: the last run's logdump to out/runNN.txt, out/willow-ios-trinket.img to boot
-#      (--loader: xnuloader/loader.efi to /cache/EFI/BOOT/BOOTAA64.EFI too), both read back, logdump zeroed.
+#   2. In OrangeFox: the last run's log out of logdump to out/runNN.txt, and those of the runs before it that the
+#      loader keeps there and this computer has not seen to out/runs/; out/willow-ios-trinket.img to boot
+#      (--loader: xnuloader/loader.efi to /cache/EFI/BOOT/BOOTAA64.EFI too), both read back.
 #   3. adb reboot, and wait (3 minutes at most) for rcon to answer again. --no-boot stops after 2.
 #
 # Needs the phone on the cable, and a kernel and loader that know halt=3 (from run 52 on).
@@ -47,6 +48,7 @@ wait_recovery() {
 if [ "$(state)" != recovery ]; then
 	if $W ping >/dev/null 2>&1; then
 		echo "iOS answers: restarting into recovery"
+		timeout 8 $W note "Wgrywam nowy system. Telefon zaraz zrestartuje się dwa razy, niczego nie dotykaj." >/dev/null 2>&1 && sleep 3
 		$W run reboot recovery
 	else
 		echo "neither iOS (rcon) nor recovery answers: put the phone into OrangeFox (power + volume up)"
@@ -61,8 +63,8 @@ S=$(stat -c %s $IMG)
 WANT=$(sha256sum $IMG | cut -c1-16)
 n=$(ls out/run[0-9]*.txt 2>/dev/null | sed 's/[^0-9]//g' | sort -n | tail -1)
 LOG=out/run$(( ${n:-0} + 1 )).txt
-$A exec-out "dd if=/dev/block/by-name/logdump bs=1M count=64 2>/dev/null" > ${LOG%.txt}.bin &&
-	python -c "import sys; d=open(sys.argv[1],'rb').read().rstrip(b'\0'); open(sys.argv[2],'wb').write(d.replace(b'\0',b'')); print('last run log:', sys.argv[2], len(d), 'bytes')" ${LOG%.txt}.bin $LOG
+$A exec-out "dd if=/dev/block/by-name/logdump bs=1M count=64 2>/dev/null" > out/logdump.bin &&
+	python tools/willow-runs.py out/logdump.bin --last $LOG --kept out/runs
 # the PMIC's clock against the PC's: the difference is what the loader adds to it (rtc_offset=, tools/willow-image.sh)
 RTC=$($A shell cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null | tr -d '\r')
 if [ -n "$RTC" ] && [ "$RTC" -gt 0 ] 2>/dev/null; then
@@ -75,7 +77,8 @@ if [ $LOADER = 1 ]; then
 	$A push xnuloader/loader.efi /tmp/loader.efi >/dev/null || exit 1
 	CMD="$CMD; mount /cache 2>/dev/null; cp /tmp/loader.efi /cache/EFI/BOOT/BOOTAA64.EFI; sync; echo loader \$(sha256sum /cache/EFI/BOOT/BOOTAA64.EFI | cut -c1-16)"
 fi
-CMD="$CMD; dd if=/dev/zero of=/dev/block/by-name/logdump bs=1M count=64 2>/dev/null; echo battery \$(cat /sys/class/power_supply/battery/capacity)%"
+# (logdump stays as it is: the loader keeps what it finds at its beginning before it writes there, log_keep_last)
+CMD="$CMD; echo battery \$(cat /sys/class/power_supply/battery/capacity)%"
 OUT=$($A shell "$CMD")
 echo "$OUT"
 echo "$OUT" | grep -q "^boot $WANT" || { echo "boot does not read back as $WANT: not restarting"; exit 1; }
@@ -93,6 +96,9 @@ for i in $(seq 1 45); do
 	sleep 4
 	if $W ping 2>/dev/null | grep -q answers; then
 		echo "iOS answers $((SECONDS - began)) s after the restart"
+		# (the banner of step 1 outlives the restart: taken back, once SpringBoard is there to do it)
+		sleep 15
+		timeout 8 $W note >/dev/null 2>&1
 		exit 0
 	fi
 done

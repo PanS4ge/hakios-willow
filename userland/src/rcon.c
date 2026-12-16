@@ -47,7 +47,8 @@
 #define SIOCAIFADDR_    0x8040691au     /* _IOW('i', 26, struct ifaliasreq) */
 
 #define PORT            2323
-#define INTERFACE       "en0"
+#define INTERFACE       interface
+static const char *interface = "en0";   /* the cable's: en1 where the radio is en0 (mss_step=14) */
 #define END             "\x1e"          /* starts the line that ends an answer */
 
 struct sockaddr_in_ {
@@ -115,6 +116,11 @@ address_en0(void)
 		printf("rcon: no socket for the interface requests: %s\n", strerror(errno));
 		return;
 	}
+	memset(&ifr, 0, sizeof(ifr));
+	strcpy(ifr.name, "en1");
+	if (ioctl_(s, SIOCGIFFLAGS_, &ifr) == 0) {
+		interface = "en1";
+	}
 	for (;;) {
 		memset(&ifr, 0, sizeof(ifr));
 		strcpy(ifr.name, INTERFACE);
@@ -138,6 +144,13 @@ address_en0(void)
 	ifra.mask = inet(ipv4(255, 255, 0, 0), 0);
 	if (ioctl_(s, SIOCAIFADDR_, &ifra) != 0) {
 		printf("rcon: %s: the address is not taken: %s\n", INTERFACE, strerror(errno));
+	}
+	/* and one where Windows' end is: 192.168.137.1 if the PC's connection was ever shared with the adapter */
+	ifra.addr = inet(ipv4(192, 168, 137, 20), 0);
+	ifra.broadaddr = inet(ipv4(192, 168, 137, 255), 0);
+	ifra.mask = inet(ipv4(255, 255, 255, 0), 0);
+	if (strcmp(interface, "en1") == 0 && ioctl_(s, SIOCAIFADDR_, &ifra) != 0) {
+		printf("rcon: %s: the second address is not taken: %s\n", INTERFACE, strerror(errno));
 	}
 	ifr.u.flags |= IFF_UP_;
 	if (ioctl_(s, SIOCSIFFLAGS_, &ifr) != 0) {
@@ -680,6 +693,7 @@ command(char *line)
 		/* the answer first: after it there is no one to give it */
 		dprintf(conn, "rcon: %s\n" END "0\n", howto ? "powering off" : to ? "restarting into recovery" : "restarting");
 		usleep(300000);
+		sync();         /* with /private/var on the flash (var_disk=1): what memory still holds of it */
 		/*
 		 * At once, by the loader, without the shutdown (kern.redwood.reset_now): the shutdown is where
 		 * runs 53 and 59 stayed. /var has its last periodic save. A kernel without it: reboot(2).

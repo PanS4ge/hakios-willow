@@ -36,7 +36,7 @@ if os.path.isfile(os.path.join(PREBUILT_DIR, "stage0")):
     shutil.copy2(os.path.join(PREBUILT_DIR, "stage0"), p)
     os.chmod(p, 0o755)
 
-for b in ["child", "var_store", "rcon", "hello_dyn", "svc_test", "surf_test", "cpu_test", "mg_test", "rwtouch", "net_test", "willow_scale"]:
+for b in ["child", "var_store", "rcon", "hello_dyn", "svc_test", "surf_test", "cpu_test", "mg_test", "rwtouch", "net_test", "willow_scale", "willow_boot"]:
     # built from userland/src by userland/build_static.sh when there is one (var_store: the store on userdata)
     p = os.path.join(USERLAND_DIR, "obj", b)
     if not os.path.isfile(p):
@@ -45,6 +45,21 @@ for b in ["child", "var_store", "rcon", "hello_dyn", "svc_test", "surf_test", "c
         dst = os.path.join(ROOT_DIR, "bin", b)
         shutil.copy2(p, dst)
         os.chmod(dst, 0o755)
+
+# willow's own programs for iOS, built on the build host (../willow-hackios/tools/mk-willow-ios.sh) into willow-ios/;
+# without a build of one's own, the prebuilt ones
+WILLOW_IOS = os.path.join(BASE_DIR, "willow-ios")
+
+def willow_ios(name):
+    for d in (WILLOW_IOS, PREBUILT_DIR):
+        if os.path.isfile(os.path.join(d, name)):
+            return os.path.join(d, name)
+    return None
+
+# willowd: iOS's Low Power Mode passed on to the kernel's governors (userland/src/willowd.m)
+if willow_ios("willowd"):
+    shutil.copy2(willow_ios("willowd"), os.path.join(ROOT_DIR, "bin", "willowd"))
+    os.chmod(os.path.join(ROOT_DIR, "bin", "willowd"), 0o755)
 
 # 2. Libraries
 for lib in ["libredwood.dylib", "libredwood-sb.dylib", "libredwood-media.dylib", "libredwood-app.dylib", "libredwood-tweaks.dylib"]:
@@ -57,12 +72,29 @@ shutil.copy2(os.path.join(USERLAND_DIR, "rc.launchd"), os.path.join(ROOT_DIR, "e
 # (no etc/rc.jobs and no com.redwood.demo job: the test programs and the fake swipe it ran are not
 # wanted on a normal boot)
 
-inject_conf = """/redwood/lib/libredwood.dylib backboardd containermanagerd containermanagerd_system
+# the page Willow at the end of Settings (userland/src/willow_settings.m). One library to a program: it opens
+# the tweak loader, which has the place when the page is not there
+settings_lib = "libredwood-tweaks.dylib"
+if willow_ios("libwillow-settings.dylib"):
+    settings_lib = "libwillow-settings.dylib"
+    shutil.copy2(willow_ios(settings_lib), os.path.join(ROOT_DIR, "lib", settings_lib))
+print(f"  Settings: {settings_lib}")
+
+# SideStore as this phone's App Store, installing through TrollStore (userland/src/willow_store.m)
+store_line = ""
+if willow_ios("libwillow-store.dylib"):
+    shutil.copy2(willow_ios("libwillow-store.dylib"), os.path.join(ROOT_DIR, "lib", "libwillow-store.dylib"))
+    store_line = "/redwood/lib/libwillow-store.dylib SideStore\n"
+    # this port's own source of applications, until it is published (tools/store/willow-apps.py makes it)
+    os.makedirs(os.path.join(ROOT_DIR, "share", "willow"), exist_ok=True)
+    shutil.copy2(os.path.join(BASE_DIR, "store", "willow-apps.json"), os.path.join(ROOT_DIR, "share", "willow"))
+
+inject_conf = f"""/redwood/lib/libredwood.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libredwood-sb.dylib SpringBoard
 /redwood/lib/libredwood-media.dylib mediaserverd
 /redwood/lib/libredwood-app.dylib Sileo
-/redwood/lib/libredwood-tweaks.dylib Preferences
-"""
+/redwood/lib/{settings_lib} Preferences
+{store_line}"""
 with open(os.path.join(ROOT_DIR, "etc", "inject.conf"), "w", encoding="utf-8", newline="\n") as f:
     f.write(inject_conf)
 
@@ -76,7 +108,8 @@ with open(os.path.join(ROOT_DIR, "share", "pattern.bin"), "wb") as f:
 
 # 5. LaunchDaemons (custom): only those whose program is in this image (/redwood/...)
 import plistlib
-for p in ["com.redwood.wifi.plist", "com.redwood.thermald.plist", "com.redwood.varstore.plist", "com.redwood.rcon.plist", "com.willow.jb.plist", "com.willow.usbnet.plist"]:
+for p in ["com.redwood.wifi.plist", "com.redwood.thermald.plist", "com.redwood.varstore.plist", "com.redwood.rcon.plist", "com.willow.jb.plist", "com.willow.boot.plist",
+          "com.willow.lowpower.plist"] + (["com.willow.usbnet.plist"] if os.environ.get("USBNET") else []):
     src = os.path.join(USERLAND_DIR, p)
     if not os.path.isfile(src):
         continue
@@ -185,6 +218,17 @@ if all(os.path.isfile(os.path.join(fw_gpu_dir, f)) for f in gpu_files):
     print("GPU firmware: fw/" + ", fw/".join(gpu_files))
 else:
     print("GPU firmware: not all of it in fw-a610/ (the system draws in software)")
+
+# 7d2. willow's cameras: the sensors' registers (bsd/dev/willow_camstream.h), made by willow-hackios/tools/willow-camtable.py
+# out of Linux's driver, in ../fw-camera (not in the repository)
+for name in ["camera-ov8856.tab"]:
+    src = os.path.join(BASE_DIR, "fw-camera", name)
+    if os.path.isfile(src):
+        os.makedirs(os.path.join(ROOT_DIR, "fw"), exist_ok=True)
+        shutil.copy2(src, os.path.join(ROOT_DIR, "fw", name))
+        print("camera: fw/" + name)
+    else:
+        print("camera: no " + name + " in fw-camera/ (no pictures)")
 
 # 7e. OpenGL ES for the window server (src/inject.c, opengl_es(): loaded only where the kernel kept
 # the GPU, service RedwoodGPU): Mesa's freedreno (tools/mk-mesa.sh) and the bridge to it (src/eagl.c,

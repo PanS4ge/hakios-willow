@@ -248,10 +248,15 @@ Pierwotne notatki:
 
 ## 7. Wi-Fi i Bluetooth
 
+**Kolejność ustalona z użytkownikiem 16.12:** najpierw Wi-Fi do końca (SSID i hasło w Ustawieniach, żeby
+dało się instalować aplikacje), **zaraz potem wracają kamery** (`docs/willowcam.md`, krok 1). Źródła do W3
+(linux-7.0.14.tar.xz, freebsd-15.1-src.txz) pobiera na Proxmoxie `xnu-deps/build/ath11k/willow-fetch.sh`;
+wynik jest w `willow-fetch.rc` obok (0 = suma się zgadza).
+
 Szczegóły w `docs/willow-driver-research.md`.
 - Wi-Fi WCN3990 (ath10k snoc, firmware w modemie):
-  - modem startuje; usługa `wlan_pd` pada 1,6 ms po starcie;
-  - najpierw testy H1, H2, H3 z raportu;
+  - **16.12: FIRMWARE GOTOWE** (`FW_READY`, stoi ponad 60 s); szczegóły niżej. Brakuje sterownika
+    (ath10k: pierścienie CE, HTC, WMI), czyli etapów W3–W7 z raportu;
   - referencja: ginkgo-mainline-linux;
   - szacunek: 7–12 sesji;
 - Bluetooth: WCN3990 po UART 0x4c90000; strona iOS jest niepewna (iOS oczekuje Broadcoma).
@@ -291,6 +296,22 @@ Research 11.12 (Haiku + sprawdzone przeze mnie w źródle):
     oknem iOS (od 0xa2000000) → iOS go nie nadpisuje;
   - dalej: porównać z logiem Androida/OrangeFox (dmesg icnss + `/sys/kernel/debug/icnss/stats`) –
     czego HLOS dostarcza PRZED UP (np. SMP2P do wlan, zegar RF/XO, SMMU SID 0x80 z `iommus`);
+- **ROZWIĄZANIE 16.12 (runy 1025 i 1026):**
+  - przyczyna: elementy SMP2P były zamienione. Nasz do modemu to 428 (427 + numer procesora), modemu do
+    nas 435 (`qcom,smem = <435 428>`: pierwszy jest PRZYCHODZĄCY). Zajmowaliśmy element modemu, więc
+    SMP2P nigdy nie działało;
+  - dowód w samym firmware (`wlanmdsp.mbn`, deasemblacja): `platform_main_task` woła `smp2p_user_init`
+    i `smp2p_create(…, 0 = APPS, "wlan")`, a gdy któraś zwróci błąd, skacze do asercji z linii 230;
+  - po poprawce (mss_step=11): modem zgłasza „ready”, pojawia się wpis `wlan`, WLFW 0x45 jest na QRTR;
+  - mss_step=12 (`willow_wlan.c`) prowadzi rozmowę w kolejności Androida (odczytanej z `cnss-daemon`
+    i icnss tego telefonu): IND_REGISTER → MSA_INFO → MP_ASSIGN → MSA_READY → CAP → BDF → CAL_REPORT.
+    Wszystko przyjęte; `FW_READY` 2,9 s po CAL_REPORT; po 60 s firmware nadal jest;
+  - chip 0x120, rodzina 0x4007, SoC 0x40670000, firmware 0x30218290 (2021-06-03), board_id niepodane (= 0xff);
+  - BDF: dla 0xff `cnss-daemon` patrzy na `androidboot.hwversion`: 1.*/2.* → `bdf_c3j.bin`, 18.*/19.* →
+    `bdf_c3x.bin`, inne → `bdwlan.bin`. Ten telefon to 18.39.0, czyli `bdf_c3x.bin`;
+  - HOST_CAP nie był potrzebny (Android go nie wysyła; `wlan_hostcap=1` go dodaje). Żądania plików
+    kalibracji (0x28) nie przyszły;
+  - modem z `mss_step` bierze prąd i nie jest jeszcze usypiany, dlatego nie ma go w zwykłej linii poleceń;
 - nie znaleziono nigdzie opisu asercji platform_main_task:230 ani sterownika WCN3990 spoza Linuksa
   (Windows/BSD) do wzięcia; bugzilla.kernel.org #217748 (sm6115 WCN3990) otwarty.
 - Bluetooth: firmware qca/crbtfw21.tlv + qca/crnv21.bin (linux-firmware), inicjalizacja jak hci_qca;
@@ -366,7 +387,7 @@ Kamera – projekt (11.12, pomysł użytkownika: „sterownik, który mówi: tu 
 
 ## 11. Cała pamięć telefonu widoczna w iOS (prośba z 11.12)
 
-- dziś Ustawienia → Pamięć pokazują ~20 GB: /var to ramfs w RAM, który zgłasza 16 GiB
+- do 16.12 Ustawienia → Pamięć pokazywały ~20 GB: /var to ramfs w RAM, który zgłasza 16 GiB
   (rm_shown_pages = 1048576 stron po 16 KB), do tego ~4 GB wolumenu systemowego;
 - cel: iOS widzi całą partycję userdata eMMC (minus to, co zajmuje system), a dane w /var leżą na flashu
   zamiast w RAM-ie i nie potrzebują var_store save;
@@ -375,12 +396,110 @@ Kamera – projekt (11.12, pomysł użytkownika: „sterownik, który mówi: tu 
   (od 8 GiB userdata) da się przenieść jednorazowo na taki wolumen;
 - powiązane z punktem 6 (Sileo: /var/jb też w RAM).
 
+**16.12: ZROBIONE, działa na telefonie.** Woluminy założone, dane przeniesione, kolejne starty z nich korzystają (iOS
+odpowiada ok. 33 s po restarcie). „Pamięć iPhone'a” liczy prawdziwą pamięć (44 z 128 GB, sprawdzone programem, sama strona
+jeszcze nieobejrzana). Nie sprawdzono pierwszego startu z pustym /var.
+
+- Czemu dane były w RAM-ie: 8.12 gotowe jądro nie miało HFS+ („Operation not supported by device”, run 34),
+  a własnego nie umieliśmy zbudować; var_store był obejściem. Dzisiejsze jądro ma HFS+ (hfs-627).
+- Dwa woluminy HFS+ w userdata (`ufs_volumes` w `bsd/dev/redwood_ufs.c`): `ufs_willow_jb` 4 GiB od bajtu
+  24 GiB (`/private/preboot/jb-rw`) i `ufs_willow_data` od 28 GiB do końca, 79 GiB (`/private/var`).
+  Archiwum var_store (dwa sloty od 8 i 16 GiB) zostaje nietknięte jako stara kopia.
+- `tools/willow-disk.sh` (telefon w OrangeFox) zakłada puste woluminy; pierwszy start z `var_disk=1`
+  wypakowuje do nich ostatnie archiwum i dopiero na końcu zakłada `/private/var/.willow-filled`. Przerwane
+  zaczyna się od nowa, nieudane = ten start ma dane w RAM-ie jak dotąd. Bez woluminów też jak dotąd.
+- `var_store save` na dysku = sync; prawdziwe archiwum robi `var_store pack`. Jądro robi sync przy wyłączaniu.
+- Próba bez telefonu: `tools/willow-qemu-disk.sh` (to samo jądro, init i var_store, dysk w układzie willow).
+  Przeszły: brak woluminów, napełnienie, napełnienie przerwane, kolejne starty, odcięcie prądu przy zapisie,
+  uszkodzone archiwum; ACL, atrybuty, twarde łącza, zapis przez mmap. `ramfs` spada do 0 MB.
+- Pierwsze montowanie trwa dłużej (jądro zakłada drzewo atrybutów, ~4900 małych zapisów) + rozpakowanie 441 MB.
+
+**RAM: 3040 MB zamiast 2496.** Telefon ma 4 GB; UEFI ma wolne 3608 MB, ale jądro bierze jeden ciągły kawałek.
+Loader leżał pod 0xA1000000 i ciął 3 GB od 0x80000000 na dwoje. Teraz 0x62000000 (`xnuloader/build.sh`,
+`common/devices/willow.conf`; drzewo urządzeń nie rezerwuje nic powyżej 0x61A00000; runy 10–14 działały
+z loaderem pod 0x61000000 i jądrem od 0x80000000). W QEMU: działa. Zostaje ~530 MB poniżej 0x7DD00000
+(0x60000000) i tam mieszka loader z UEFI; scalenie tego z resztą = zmiany w jądrze, nieopłacalne.
+
+Kolejność na telefonie:
+1. `cp out/wifi14/test-disk16.img out/willow-ios-trinket.img`, `bash tools/willow-cycle.sh --loader`
+   (Wi-Fi, wyłączanie i 3040 MB; woluminów jeszcze nie ma, więc dane w RAM-ie). W logu: „phys window 80000000
+   size be000000”, „the radio's interrupt lines work”.
+2. Gdy działa: w iOS `var_store save`, do OrangeFox, `bash tools/willow-disk.sh`, restart. W logu: „iOS's data
+   moved onto the flash”, potem `ramfs 0` w linii „memory:”.
+3. Odwrót: `out/wifi14/normal-f7b914cd.img` + `out/wifi14/loader.before-poweroff.efi`; dane wracają z archiwum
+   (stan z ostatniego `save` przed przenosinami).
+
+## 12. Ustawienia → Willow, governory, logi, dane baterii (prośba z 16.12)
+
+**16.12: działa na telefonie**, strona nazywa się teraz „HackiOS Willow”. Oszczędności prądu nie są zmierzone.
+
+- **Ustawienia iOS, ostatnia pozycja: „Willow”** (`willow-hackios-userland/userland/src/willow_settings.m`, budowane
+  przez `tools/mk-willow-ios.sh`; po polsku albo angielsku, według języka iOS): Bateria (prąd, moc, dwa wykresy,
+  zużycie z ekranem włączonym i zgaszonym), Procesor, Grafika i pamięć, Logi, Kamery, Następny restart,
+  Eksperymentalne. Wybór zapisuje się w `/private/var/mobile/Library/Willow/settings`, po starcie przywraca go
+  `willow_boot`; rzeczy eksperymentalne nie są przywracane.
+- **Procesor:** `kern.redwood.willow_cpu` 0 automatyczny, 1 zawsze max, 2 automatyczny z limitem baterii,
+  3 oszczędny, 4 ostrożny, 5 płynny; `willow_dark_cores` zostawia rdzenie Gold w spokoju przy zgaszonym ekranie;
+  `willow_touch_boost`. Tryb niskiego zużycia energii z iOS działa na to wszystko (`willowd` → `willow_lowpower`).
+- **Grafika, pamięć, szyny:** `willow_gpu`, `willow_ddr`, `willow_rail` (opis nad `power_thread` w
+  `redwood_osm.c`). Dotąd GPU 950 MHz, DDR 1804 MHz i szyny na TURBO stały tak bez przerwy. Boot-arg
+  `willow_power=0` wyłącza całość. Gdy RPM raz odmówi, wątek wraca na górę i już nic nie zmienia.
+- **Bateria w iOS:** stan, prąd i pojemność z miernika PMIC idą do sterownika baterii iOS
+  (boot-arg `willow_power_source=0` wyłącza); historia co 5 minut z 48 godzin w `willow_battery_history`.
+- **Logi:** loader przed startem odkłada log poprzedniego przebiegu w `logdump` (31 miejsc po 2 MB, najstarszy
+  znika; z kilku startów bez jądra pod rząd zostaje ostatni). `willow_boot` robi z nich pliki
+  `Library/Willow/Logs/run-NNNN[-panic].txt`; ile zostaje, ustawia się w Logach (domyślnie 20, a gdy /var jest
+  w RAM-ie najwyżej 5). `tools/willow-cycle.sh` nie zeruje już `logdump`, a zachowane przebiegi zapisuje w
+  `out/runs/` (`tools/willow-runs.py`).
+- **Sprawdzone w QEMU:** log przechodzi przez kolejne starty i trafia do plików, ustawienia wracają po starcie,
+  zostawianie rdzeni w spokoju, dane na HFS+ bez błędów, czas zapisu jak przed zmianami. QEMU nie ma GPU, RPM,
+  miernika baterii ani samego iOS; strona w Ustawieniach i dane baterii działają od 16.12 na telefonie.
+
+Na telefonie, po punkcie 11.1: czy „Willow” jest na końcu Ustawień; prąd w Baterii przed i po zmianie trybu, z ekranem
+włączonym i zgaszonym; w logu linie „willow: power:” i „willow: cpu:”. Gdy ekran miga albo telefon się wiesza:
+boot-arg `willow_power=0`.
+
+## 13. SideStore w miejscu App Store (prośba z 16.12)  ← DZIAŁA (16.12)
+
+- SideStore siedzi w obrazie prefiksu (`tools/sidestore.py` → `jb.apfs`, wgrywa go `tools/willow-jb.sh`) na miejscu
+  App Store w docku. Biblioteka `userland/src/willow_store.m` dodaje 17 źródeł i zmienia przycisk: jedno tapnięcie
+  FREE pobiera, instaluje (przez `willowd install` → TrollStore) i otwiera aplikację. Bez Apple ID, pliku parowania,
+  pytania o powiadomienia.
+- Własne źródło (`tools/store/willow-apps.py` → `willow-apps.json`): tylko wolne programy z wydań ich autorów.
+  Użytkownik nie chce w nim webappek. Piracki i przerabiany katalog (iosboom, appdb, „++”) nie wchodzi.
+- Programy rysujące Metalem (Flutter, gry) są pominięte, bo się tu nie otworzą: `METAL = False` w generatorze.
+  W cudzych źródłach takie zostają.
+
+## 14. Grafika staje po błędzie jednego programu (16.12)  ← NAPRAWIONE, sprawdzone na telefonie
+
+- Objaw: obraz stoi, `rcon` odpowiada; w logu „no answer”, „THE SMMU REFUSED … syndrome 0x13” (zapis pod adres,
+  którego nikt nie ma). Przyczyna zatrzymania: SMMU bez bitu HUPCF (`SMMU_SCTLR_SERVE_AFTER_FAULT`) po jednym
+  odrzuconym zapisie nie obsługuje już niczego. Linux ustawia ten bit dla Adreno, redwood też; `redwood_a610.c`
+  go nie miał. Teraz ma.
+- Skąd sam zły zapis: **nie wiadomo**, drugi raz nie wystąpił. Jądro mówi teraz w logu „a610: gpu: fault” i czyj to
+  adres (`redwood_gpu_whose`: za końcem bufora, w oddanym za wcześnie, czy niczyj).
+- Gdy rdzeń i tak stanie na 2 s, dostaje nowe zasilanie i start (`a610_gpu_recover`, 23 ms, do 32 razy na przebieg);
+  oddane mu zadania przepadają. Próba: `sysctl kern.redwood.willow_gpu_hang=1`. Sprawdzony tak tylko postój
+  procesora poleceń, nie każdy rodzaj zawieszenia.
+
+## 15. Metal i OpenGL ES dla programów  ← NIEZACZĘTE, największa przeszkoda dla sklepu
+
+- `MTLCreateSystemDefaultDevice()` daje nil, a OpenGL ES (`eagl.c`) działa tylko w serwerze okien. Dlatego gry
+  (DevilutionX: „Couldn't find matching render driver”) i wszystko z Fluttera nie rysuje.
+- Upstream ma niepełny sterownik Metala (`redwoodmetal.m`): bez kopiowania (blit), MSAA resolve, stert i zdarzeń.
+  Kompilator shaderów dla niego zbudowany 16.12 na Proxmoxie:
+  `xnu-deps/build/mesa/out/libredwoodair.dylib` (`AIR=1 tools/mk-mesa.sh`, około 3 min).
+- Krok tańszy: `EAGLContext` i `CAEAGLLayer` w programach przez naszą `libredwood-gl` (gry na SDL, Xash3D).
+
 ## Czeka na użytkownika
 
 - porządki na Proxmoxie (11.12: użytkownik zdecydował zostawić na razie): /root/willow-build (2,3 GB) i 28
   pakietów z INSTALLED.txt (symulacja apt: nic z Proxmoxa); wszystkie źródła i wyniki budowania są lokalnie;
   VM 104 działa;
 
-- test ekranu ładowania: wyłączony telefon + ładowarka; czy widać ekran ładowania i czy po 30 s gaśnie;
-- udostępnianie internetu w Windows może się wyłączyć po restarcie PC (11.12: usługa SharedAccess
-  zatrzymana, telefon bez internetu).
+- ekran ładowania (wyłączony telefon + ładowarka): bez tekstu, gaśnie po 8 s, klik power gasi i zapala,
+  przytrzymanie 1,5 s włącza telefon;
+- **kamery: systemowy Aparat pokazuje obraz z OV8856** (16.12, zwykły obraz z Wi-Fi). Zostało: zapis zdjęcia do sprawdzenia,
+  przednia i główna 48 MP, kolory. Szczegóły: `docs/willowcam.md`;
+- ekran ładowania: gasi też podświetlenie (układ KTD3137 po I2C); wgrane, czeka na potwierdzenie użytkownika;
+- Ustawienia > HackiOS Willow: sekcja „Vibeowanie” (dawniej „Claude”) jest widoczna tylko w czasie pracy.

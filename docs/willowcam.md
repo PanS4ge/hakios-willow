@@ -1,5 +1,44 @@
 # WillowCam: aparat na willow
 
+## Stan (16.12): systemowy Aparat pokazuje prawdziwy obraz
+
+OV8856 (8 Mpix, gniazdo 3) daje 30 klatek/s, 1632x1224, RAW10. Sterownik `xnu/files/bsd/dev/willow_camstream.h` robi z tego
+`/dev/redwood-camera` (umowa: `xnu/files/bsd/sys/redwood_camera.h`), a gotowa `libredwood-media.dylib` w mediaserverd
+zamienia to na tylną kamerę iOS. Osobna aplikacja ani `willowcamd` nie są potrzebne.
+
+| gniazdo | co odpowiada | stan |
+|---|---|---|
+| 0 | Samsung S5KGM1, 48 MP, adres 0x2d (silnik ostrości 0x0c, pamięć 0x52) | rozpoznany, bez sterownika |
+| 1 | tylko pamięć 0x52 | sensor nieznany |
+| 2 | OV13855, 13 MP, 0x36 | rozpoznany, bez sterownika |
+| 3 | OV8856, 8 MP, 0x10 | **działa** |
+| 4 | silnik ostrości 0x0c, pamięci 0x50/51/54 | sensor nieznany |
+
+Droga klatki: sensor → CSIPHY2 (4 linie po 720 Mbit/s) → CSID0 → ISPIF → VFE0 RDI0 → SMMU → 4 bufory. Bez przerwań: stan VFE
+co 2 ms. Włącza się przy pierwszym odczycie urządzenia, gaśnie po zamknięciu albo 3 s bez odczytu.
+
+Próby bez wgrywania jądra (`sysctl`): `willow_cam_source` 0 sensor, 1 generator w CSID (wszystko oprócz sensora), 2 sztuczne
+pasy (sam iOS); `willow_cam_mode` 1 = 3264x2448 (**nie sprawdzone**); `willow_cam_tweak="adres=wartość …"`; `willow_cam_select`
+= GPIO 123. Jedna klatka na komputer: `out/grab.sh` (dd z urządzenia), potem RAW10 → PNG.
+
+Rejestry sensora: `python -I tools/willow-camtable.py ov8856.c camera-ov8856.tab` z pliku Linuksa (GPL, **nie trafia do repo**),
+wynik do `willow-hackios-userland/fw-camera/`. Plik w `/private/var/mobile/Library/Willow/` ma pierwszeństwo: tylko do prób.
+
+Pułapki:
+- wywracanie telefonu przy sondzie = pełna pula `ml_io_map` (8 MB): `kmem_alloc(io_submap, 393216) failed with 3`.
+  `IO_MAP_SIZE` 32 MB (`xnu/willow-local.patch`). To nie był TrustZone ani modem;
+- blok kamer nie odpowiadał bez `gcc_camera_ahb_clk` (GCC + 0x17008);
+- SMMU: jeden wpis 0x420/maska 3 jest odrzucany (odczyt 0); trzeba dwóch z drzewa urządzeń: 0x420/0 i 0x421/2;
+- tryby 3264x2448 i 1632x1224 w ov8856.c mają własny reset i PLL pod inny kwarc: przy 19,2 MHz trzeba je pominąć.
+
+Czego brakuje: zapis zdjęcia nie sprawdzony; przednia kamera (OV13855?) czarna; główna 48 MP; strojenie kolorów
+(`/redwood/fw/camera-<nazwa>.isp`); przy ruchu widać czasem poziome rozcięcie obrazu (linia w poprzek linii sensora, więc raczej
+rysowanie na ekran niż VFE).
+
+---
+
+Dalej: wcześniejsze kroki i fakty sprzętowe (historia).
+
 Cel i kolejność kroków: `PLAN-willow-reszta.md`, punkt 8, akapit „Kamera – projekt”. W skrócie:
 jądro → surowe klatki → `willowcamd` → aplikacja WillowCam (TrollStore) → przekierowanie
 AVFoundation w aplikacjach („tu nie przejdziesz, idź do naszego”).
@@ -24,10 +63,10 @@ Kod Linuksa jest na GPL, więc piszemy własny kod według opisu rejestrów, bez
 | gniazdo | CSIPHY | CCI | MCLK (GPIO, zegar) | reset | zasilanie (dt) |
 |---|---|---|---|---|---|
 | 0 | 0 | M0 | GPIO 34, MCLK0 | GPIO 48 | VIO = PM6125 L12 1,8 V; VANA 2,8 V przez GPIO 41; VDIG 1,104 V przez GPIO 119; VAF 2,8 V przez GPIO 86 |
-| 1 | 1 | M0 | GPIO 36, MCLK1 | GPIO 46 | VIO L12; VANA = `cam_avdd_fixed_regulator` (GPIO 131); custom GPIO 100, 101 |
-| 2 | 2 | M1 | GPIO 36 (etykieta MCLK2) | GPIO 42 | VIO L12; VANA GPIO 131; VDIG przez GPIO 49; custom 100, 101 |
+| 1 | 1 | M0 | GPIO 36, MCLK2 (zegary 0x50/0x51 w dt; pin wspólny z gniazdem 2) | GPIO 46 | VIO L12; VANA = `cam_avdd_fixed_regulator` (GPIO 131); custom GPIO 100, 101 |
+| 2 | 2 | M1 | GPIO 36, MCLK2 | GPIO 42 | VIO L12; VANA GPIO 131; VDIG przez GPIO 49; custom 100, 101 |
 | 3 | 2 | M1 | GPIO 35, MCLK1 | GPIO 45 | VIO L12; VANA GPIO 131; VDIG przez GPIO 49; custom 123 |
-| 4 | 1 | M1 | GPIO 44 (MCLK4) | GPIO 47 | VIO L12; VANA GPIO 131; VDIG PM8008 L1; VAF przez GPIO 86 |
+| 4 | 1 | M1 | GPIO 44, MCLK3 (etykieta w dt: MCLK4) | GPIO 47 | VIO L12; VANA GPIO 131; VDIG PM8008 L1; VAF przez GPIO 86 |
 
 - Wszystkie gniazda mają w dt mount-angle 90 i pozycję 0. Która kamera jest przednia, ustala
   userspace Xiaomi (`libmmcamera_*`), więc trzeba to sprawdzić odczytem ID.
@@ -61,6 +100,45 @@ Wynik: GDSC camss_top = 0x00222001 (SW_COLLAPSE, wyłączony), wszystkie gałęz
 cci_ahb, camss_cci, mclk0–3, csiphy0, csid0) = 0x80000000 (CLK_OFF), RCG CCI i MCLK0/1 wyłączone
 (ROOT_OFF), konfiguracje 0x00100000. Czyli: offsety z gcc-sm6125.c pasują (wartości są typowe dla
 resetu, nie 0 i nie śmieci), a UEFI niczego w kamerach nie włączył. Krok 1 zaczyna od zera.
+
+## Krok 1: skan gniazd  ← ZROBIONE (16.12; przyczyna wywracania: pula map, patrz „Stan”)
+
+`xnu/files/bsd/dev/willow_camera.c`, `sysctl -w kern.redwood.willow_cam_probe=N` (1 wszystkie gniazda,
+10–14 jedno, 2 sam odczyt). Dwie próby, obie przy działającym modemie (`mss_step`), obie skończyły się
+paniką od razu po poleceniu: run 1025 (stary tryb 2: piny czytane we wszystkich trzech kaflach) i run 1026
+(nowy tryb 2: tylko odczyt, każdy pin we własnym kaflu). Samo czytanie wystarcza, więc to nie zasilanie
+ani zegary. Treść paniki przepadła: loader przewijał cały log na ekranie, zanim go zapisał (poprawione,
+teraz najpierw zapis). **Przyczyna nieznana**; nie wiadomo nawet, czy to była panika jądra, czy reset z TrustZone.
+
+Od 16.12 (zbudowane, **nie sprawdzone na telefonie**): każdy rejestr jest najpierw czytany przez
+`willow_try_read32()` (`willow_wlan.c`, zaczep w `osfmk/arm64/sleh.c`). Błąd magistrali nie kończy wtedy jądra,
+tylko daje w logu „GPIO N DOES NOT ANSWER”; gniazdo, w którym coś nie odpowiada, zostaje nietknięte. Przed resetem
+z TrustZone to nie chroni. Nowe tryby: `100+pin` czyta jeden pin, `300`–`303` jeden MCLK, `20`–`24` to gniazdo
+z pinami „custom” (100/101 albo 123) w stanie wysokim.
+
+Próba: obraz bez `mss_step`, potem
+
+    bash tools/willow-cam-test.sh          # sam odczyt, po jednym rejestrze
+    bash tools/willow-cam-test.sh 3        # gniazdo 3: jaki to sensor
+    bash tools/willow-cam-test.sh block    # blok kamer w SoC (krok 2a)
+
+Skrypt zapisuje każdy krok na komputerze (`out/cam-test.txt`), zanim o niego poprosi, więc ostatnia linia mówi,
+co wywróciło telefon, nawet gdy log przepadnie.
+
+Kafle wszystkich 133 pinów (tabela wyjęta z jądra Linuksa w OrangeFox; nasza się zgadzała):
+west 0–9, 14–17, 22–33, 87–93; south 34–37, 44–86, 94–103, 117–120, 129–132; east 10–13, 18–21, 38–43,
+104–116, 121–128.
+
+## Krok 2a: sam blok kamer w SoC  ← ZROBIONE (16.12, odpowiada 8 z 8 części)
+
+`willow_cam_probe=3`, czyli `bash tools/willow-cam-test.sh block`: włącza domeny camss_top i camss_vfe0, zegary z
+kwarcu (19,2 MHz, bez PLL i bez zmian napięć), czyta rejestr wersji CCI, CSIPHY0–2, CSID0, ISPIF i VFE0, potem
+wszystko wyłącza w odwrotnej kolejności. Nie rusza żadnego pinu ani sensora. Adresy bloków są z drzewa urządzeń
+telefonu, zegary z gcc-sm6125.c. Bez tego, co ten krok powie, nie ma co pisać toru obrazu (CSIPHY → CSID → ISPIF → VFE
+→ pamięć).
+
+Co znalazły próby w tym przebiegu, razem z nazwą sensora rozpoznaną po ID, jest w `kern.redwood.willow_cam_found` i w
+Ustawienia → Willow → Kamery. Samej próby nie da się stamtąd uruchomić, bo odczyty wywracały telefon.
 
 ## Krok 1: przepis
 

@@ -8,6 +8,7 @@ willow.py: the phone's console over the USB cable (the phone runs userland/src/r
     python tools/willow.py pull REMOTE LOCAL     a file from the phone
     python tools/willow.py dmesg                 the kernel's message buffer
     python tools/willow.py screenshot [OUT.png]  what the panel shows (default out/screen.png)
+    python tools/willow.py note [TEXT]          tell the user what is being done (Settings > HackiOS Willow, and on the screen)
     python tools/willow.py ping                  is it there?
 
 The phone is 169.254.20.20 port 2323 (WILLOW=host[:port] says otherwise). Windows gives its end of the
@@ -117,7 +118,7 @@ def by_dhcp(timeout):
         return None
     phones, _, locals_ = " ".join(out.split()).partition("|")
     port = target()[1]
-    for host in phones.split():
+    for host in ["192.168.137.20"] + phones.split():         # (rcon's second address, where the radio is en0)
         for local in locals_.split():
             if host.rsplit(".", 1)[0] != local.rsplit(".", 1)[0]:
                 continue
@@ -253,6 +254,10 @@ def main(argv):
     phone = Phone()
     if len(argv) > 1 and argv[1] == "run":
         _, status = phone.run(" ".join(f'"{a}"' if " " in a else a for a in argv[2:]), echo=out)
+        return status
+    if len(argv) > 1 and argv[1] == "note":
+        text = " ".join(argv[2:]).replace('"', "'")
+        _, status = phone.run("/redwood/bin/willowd note" + (f' "{text}"' if text else ""), echo=out)
         return status
     if len(argv) > 1 and argv[1] == "dmesg":
         _, status = phone.run("dmesg", echo=out)

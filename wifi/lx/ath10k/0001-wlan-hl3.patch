@@ -1,0 +1,124 @@
+What the Redmi Note 8T's firmware (WLAN.HL.3.0.2) wants otherwise than the WLAN.HL.2.0 that ath10k's
+WCN3990 support was written for. Each was found on the same chip and firmware in a Redmi Note 8 under
+Linux (docs/willow-driver-research.md, W3); the structures are those of ath11k, which speaks the same
+protocol in a later version:
+
+  - the chains the host configures may not be more than the board has (this one has 1);
+  - "create interface" says how many streams it may use, for each band;
+  - "start interface" has two more fields (the streams), says that LDPC is received, and refuses a
+    beacon interval or DTIM period of 0.
+
+--- a/ath10k/wmi-tlv.h
++++ b/ath10k/wmi-tlv.h
+@@ -1880,8 +1880,25 @@
+ 	__le32 bcn_tx_power;
+ 	__le32 num_noa_descr;
+ 	__le32 disable_hw_ack;
++	/* WLAN.HL.3 reads on from here (ath11k: struct wmi_vdev_start_req_cmd) */
++	__le32 preferred_tx_streams;
++	__le32 preferred_rx_streams;
+ } __packed;
+ 
++/* WLAN.HL.3: behind struct wmi_vdev_create_cmd, and then one of these for each band */
++struct wmi_tlv_vdev_create_more {
++	__le32 num_cfg_txrx_streams;
++	__le32 pdev_id;
++} __packed;
++
++struct wmi_tlv_vdev_txrx_streams {
++	__le32 band;			/* 0: 2.4 GHz, 1: 5 GHz */
++	__le32 supported_tx_streams;
++	__le32 supported_rx_streams;
++} __packed;
++
++#define WMI_TLV_VDEV_START_LDPC_RX_ENABLED	(1 << 3)
++
+ enum {
+ 	WMI_TLV_PEER_TYPE_DEFAULT = 0, /* generic / non-BSS / self-peer */
+ 	WMI_TLV_PEER_TYPE_BSS = 1,
+--- a/ath10k/wmi-tlv.c
++++ b/ath10k/wmi-tlv.c
+@@ -1927,8 +1927,9 @@
+ 		cfg->num_tids = __cpu_to_le32(ar->hw_params.num_peers * 2);
+ 	else
+ 		cfg->num_tids = __cpu_to_le32(TARGET_TLV_NUM_TIDS);
+-	cfg->tx_chain_mask = __cpu_to_le32(0x7);
+-	cfg->rx_chain_mask = __cpu_to_le32(0x7);
++	/* (WLAN.HL.3 refuses to start a channel with more chains than the board has) */
++	cfg->tx_chain_mask = __cpu_to_le32(ar->num_rf_chains ? BIT(ar->num_rf_chains) - 1 : 0x7);
++	cfg->rx_chain_mask = cfg->tx_chain_mask;
+ 	cfg->rx_timeout_pri[0] = __cpu_to_le32(0x64);
+ 	cfg->rx_timeout_pri[1] = __cpu_to_le32(0x64);
+ 	cfg->rx_timeout_pri[2] = __cpu_to_le32(0x64);
+@@ -2141,16 +2142,42 @@
+ 				  const u8 mac_addr[ETH_ALEN])
+ {
+ 	struct wmi_vdev_create_cmd *cmd;
++	struct wmi_tlv_vdev_create_more *more;
++	struct wmi_tlv_vdev_txrx_streams *streams;
+ 	struct wmi_tlv *tlv;
+ 	struct sk_buff *skb;
++	u32 chains = clamp_t(u32, ar->num_rf_chains, 1, 2);
++	void *ptr;
++	int i;
+ 
+-	skb = ath10k_wmi_alloc_skb(ar, sizeof(*tlv) + sizeof(*cmd));
++	skb = ath10k_wmi_alloc_skb(ar, sizeof(*tlv) + sizeof(*cmd) + sizeof(*more) +
++				   sizeof(*tlv) + 2 * (sizeof(*tlv) + sizeof(*streams)));
+ 	if (!skb)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	ptr = skb->data + sizeof(*tlv) + sizeof(*cmd);
++	more = ptr;
++	more->num_cfg_txrx_streams = __cpu_to_le32(2);
++	more->pdev_id = __cpu_to_le32(0);
++	ptr += sizeof(*more);
++	tlv = ptr;
++	tlv->tag = __cpu_to_le16(WMI_TLV_TAG_ARRAY_STRUCT);
++	tlv->len = __cpu_to_le16(2 * (sizeof(*tlv) + sizeof(*streams)));
++	ptr += sizeof(*tlv);
++	for (i = 0; i < 2; i++) {
++		tlv = ptr;
++		tlv->tag = __cpu_to_le16(WMI_TLV_TAG_STRUCT_VDEV_TXRX_STREAMS);
++		tlv->len = __cpu_to_le16(sizeof(*streams));
++		streams = (void *)tlv->value;
++		streams->band = __cpu_to_le32(i);
++		streams->supported_tx_streams = __cpu_to_le32(chains);
++		streams->supported_rx_streams = __cpu_to_le32(chains);
++		ptr += sizeof(*tlv) + sizeof(*streams);
++	}
++
+ 	tlv = (void *)skb->data;
+ 	tlv->tag = __cpu_to_le16(WMI_TLV_TAG_STRUCT_VDEV_CREATE_CMD);
+-	tlv->len = __cpu_to_le16(sizeof(*cmd));
++	tlv->len = __cpu_to_le16(sizeof(*cmd) + sizeof(*more));
+ 	cmd = (void *)tlv->value;
+ 	cmd->vdev_id = __cpu_to_le32(vdev_id);
+ 	cmd->vdev_type = __cpu_to_le32(vdev_type);
+@@ -2211,6 +2238,8 @@
+ 		flags |= WMI_VDEV_START_HIDDEN_SSID;
+ 	if (arg->pmf_enabled)
+ 		flags |= WMI_VDEV_START_PMF_ENABLED;
++	if (ar->ht_cap_info & (WMI_HT_CAP_LDPC | WMI_HT_CAP_RX_LDPC))
++		flags |= WMI_TLV_VDEV_START_LDPC_RX_ENABLED;
+ 
+ 	ptr = (void *)skb->data;
+ 
+@@ -2219,12 +2248,15 @@
+ 	tlv->len = __cpu_to_le16(sizeof(*cmd));
+ 	cmd = (void *)tlv->value;
+ 	cmd->vdev_id = __cpu_to_le32(arg->vdev_id);
+-	cmd->bcn_intval = __cpu_to_le32(arg->bcn_intval);
+-	cmd->dtim_period = __cpu_to_le32(arg->dtim_period);
++	/* (a station has neither before it is associated, and WLAN.HL.3 takes no 0) */
++	cmd->bcn_intval = __cpu_to_le32(arg->bcn_intval ? arg->bcn_intval : 100);
++	cmd->dtim_period = __cpu_to_le32(arg->dtim_period ? arg->dtim_period : 1);
+ 	cmd->flags = __cpu_to_le32(flags);
+ 	cmd->bcn_tx_rate = __cpu_to_le32(arg->bcn_tx_rate);
+ 	cmd->bcn_tx_power = __cpu_to_le32(arg->bcn_tx_power);
+ 	cmd->disable_hw_ack = __cpu_to_le32(arg->disable_hw_ack);
++	cmd->preferred_tx_streams = __cpu_to_le32(clamp_t(u32, ar->num_rf_chains, 1, 2));
++	cmd->preferred_rx_streams = cmd->preferred_tx_streams;
+ 
+ 	if (arg->ssid) {
+ 		cmd->ssid.ssid_len = __cpu_to_le32(arg->ssid_len);

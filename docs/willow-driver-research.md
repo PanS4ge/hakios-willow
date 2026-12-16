@@ -97,7 +97,10 @@ MPSS (PAS 4) ─ SMEM/SMP2P/GLINK ─ QRTR ─ usługi APPS: lokator 0x40, RMTFS
 | Ident. z QMI | — | `chip_id 0x120`, `board_id 0xff` | — | oczekiwane wartości |
 | Lokator (pd-mapper) | pliki JSON pd-mappera w `/vendor` (nie zebrane) | userspace pd-mapper; w jądrze brak wpisu `qcom,sm6125` (issue #1) | `sm6115_domains` | tablica w `redwood_mss.c` = `mpss_root_pd_gps` + `mpss_wlan_pd`, **1:1 z mainline** |
 
-### 2.3 Asercja w `wlan_pd`: co mówią źródła
+### 2.3 Asercja w `wlan_pd`: co mówią źródła  ← ROZWIĄZANE 16.12
+
+Przyczyną były zamienione elementy SMP2P (nasz 428, modemu 435), nie H1–H6. Razem z W2 (rozmowa do
+`FW_READY`) opisane w `PLAN-willow-reszta.md`, pkt 7. Następny etap: W3. Reszta tego rozdziału jest historyczna.
 
 Fakty z triangulacji:
 - Android (`icnss.c`) i mainline (`ath10k qmi.c`) **niczego nie robią z WCN3990 przed pojawieniem
@@ -128,7 +131,7 @@ Różnice między HackiOS a działającym Linuksem, od najbardziej podejrzanej:
 | H6 | sysmon/SSCTL (QMI 0x2b, instancja 0x12) | mainline podłącza `qcom_sysmon` | brak | niski priorytet: dotyczy powiadomień SSR, nie startu PD |
 
 Do każdego testu warto zbierać to samo: SFR (SMEM 421) w całości, bity SMP2P `wlan`
-z elementu 428 i ich czas, raport PFR lokatora, listę kanałów GLINK, listę żądań TFTP i UP/DOWN
+z elementu 435 i ich czas, raport PFR lokatora, listę kanałów GLINK, listę żądań TFTP i UP/DOWN
 z servreg.
 
 Ślad referencyjny (opcjonalny, decyzja użytkownika): wydanie v0.2.0 ginkgo-ML ma ten sam board-id
@@ -494,7 +497,7 @@ App Store wymaga osobnego tematu (SEP/FairPlay/Apple ID); Wi-Fi go nie rozwiąż
 | VMID | HLOS 0x3, MSS_MSA 0xF, WLAN 0x18, WLAN_CE 0x19, NAV 0x2B |
 | Usługi QRTR | WLFW 0x45 (v1, inst. 0), lokator 0x40, RMTFS 0x0E, TFTP 0x1000, servreg notifier 0x42 (inst. 180) |
 | Domeny | `msm/modem/root_pd` (tms/servreg, gps/gps_service), `msm/modem/wlan_pd` (tms/servreg, kernel/elf_loader, wlan/fw), inst. 180 |
-| SMP2P modem → APPS | element 428; wpis `wlan`: bit 0 force-fatal, bit 1 early-crash |
+| SMP2P modem → APPS | element 435 (nasz do modemu: 428 = 427 + numer procesora; w `qcom,smem` pierwszy jest PRZYCHODZĄCY); wpis `wlan`: bit 0 force-fatal, bit 1 early-crash |
 | Zasilania Wi-Fi | L8 0,64 V, L16 1,8 V, L17 1,304 V, L23 3,0–3,3 V |
 | Zasilania BT | L9 1,7–1,9 V, L17, L23 3,0–3,4 V, L16 |
 | UART BT | 0x4C90000 (QUPv3_1 SE4), GPIO10–13, SPI 312 |

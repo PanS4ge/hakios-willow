@@ -1,0 +1,228 @@
+{
+ "name": "HackiOS Willow",
+ "identifier": "com.willow.store",
+ "sourceURL": "https://raw.githubusercontent.com/PanS4ge/hakios-willow/willow/store/willow-apps.json",
+ "subtitle": "Free, open-source applications",
+ "tintColor": "3F8F5F",
+ "iconURL": "https://github.com/PanS4ge.png?size=256",
+ "website": "https://github.com/PanS4ge/hakios-willow",
+ "description": "Applications their own projects publish for iOS, collected for this phone. Nothing here is modified or decrypted, and nothing needs an Apple ID.",
+ "featuredApps": [
+  "com.loki-project.loki-messenger",
+  "G7YU7X7KRJ.SworIM",
+  "chat.rocket.ios",
+  "app.vger.voyager",
+  "com.fredrikburmester.streamyfin"
+ ],
+ "apps": [
+  {
+   "name": "Session",
+   "bundleIdentifier": "com.loki-project.loki-messenger",
+   "developerName": "session-foundation",
+   "subtitle": "A private messenger without a telephone number.",
+   "localizedDescription": "A private messenger without a telephone number.\n\nOpen source: https://github.com/session-foundation/session-ios",
+   "iconURL": "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/db/24/32/db2432d1-bf5c-af52-14e3-b0fe7a7e8891/AppIcon-0-0-1x_U007epad-0-1-0-85-220.png/512x512bb.jpg",
+   "tintColor": "31F196",
+   "category": "social",
+   "screenshotURLs": [],
+   "versions": [
+    {
+     "version": "2.15.9",
+     "buildVersion": "730",
+     "date": "2026-12-14T02:58:58Z",
+     "downloadURL": "https://github.com/session-foundation/session-ios/releases/download/2.15.9/session-2.15.9.ipa",
+     "size": 58220017,
+     "minOSVersion": "15.6",
+     "localizedDescription": "Version 2.15.9."
+    }
+   ],
+   "appPermissions": {
+    "entitlements": [],
+    "privacy": {}
+   }
+  },
+  {
+   "name": "Monal",
+   "bundleIdentifier": "G7YU7X7KRJ.SworIM",
+   "developerName": "monal-im",
+   "subtitle": "A messenger for XMPP, with encryption.",
+   "localizedDescription": "A messenger for XMPP, with encryption.\n\nOpen source: https://github.com/monal-im/Monal",
+   "iconURL": "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/8b/74/47/8b744704-b54e-952a-39bf-3ae8fda98eb8/AppIcon-0-0-1x_U007epad-0-1-0-85-220.png/512x512bb.jpg",
+   "tintColor": "1E88E5",
+   "category": "social",
+   "screenshotURLs": [],
+   "versions": [
+    {
+     "version": "6.4.24",
+     "buildVersion": "1102",
+     "date": "2026-10-25T16:38:54Z",
+     "downloadURL": "https://github.com/monal-im/Monal/releases/download/Build_iOS_1102/Monal.ipa",
+     "size": 39970806,
+     "minOSVersion": "14.0",
+     "localizedDescription": "Version 6.4.24."
+    }
+   ],
+   "appPermissions": {
+    "entitlements": [],
+    "privacy": {}
+   }
+  },
+  {
+   "name": "Rocket.Chat",
+   "bundleIdentifier": "chat.rocket.ios",
+   "developerName": "RocketChat",
+   "subtitle": "Team chat for a Rocket.Chat server.",
+   "localizedDescription": "Team chat for a Rocket.Chat server.\n\nOpen source: https://github.com/RocketChat/Rocket.Chat.ReactNative",
+   "iconURL": "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/bd/5e/f1/bd5ef119-24eb-f33a-8ce9-2f6fc6a7fa1f/AppIcon-0-0-1x_U007epad-0-1-sRGB-85-220.png/512x512bb.jpg",
+   "tintColor": "F5455C",
+   "category": "social",
+   "screenshotURLs": [],
+   "versions": [
+    {
+     "version": "4.78.1",
+     "buildVersion": "110169",
+     "date": "2026-11-09T21:46:09Z",
+     "downloadURL": "https://github.com/RocketChat/Rocket.Chat.ReactNative/releases/download/4.78.1/ios-release.ipa",
+     "size": 70130828,
+     "minOSVersion": "16.4",
+     "localizedDescription": "Version 4.78.1."
+    }
+   ],
+   "appPermissions": {
+    "entitlements": [],
+    "privacy": {}
+   }
+  },
+  {
+   "name": "Voyager",
+   "bundleIdentifier": "app.vger.voyager",
+   "developerName": "aeharding",
+   "subtitle": "A client for Lemmy that looks at home on iOS.",
+   "localizedDescription": "A client for Lemmy that looks at home on iOS.\n\nOpen source: https://github.com/aeharding/voyager",
+   "iconURL": "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/94/4c/01/944c0160-11bf-4218-4dc0-4c45864e5460/AppIcon-0-0-1x_U007epad-0-1-85-220.png/512x512bb.jpg",
+   "tintColor": "0A84FF",
+   "category": "social",
+   "screenshotURLs": [],
+   "versions": [
+    {
+     "version": "2.49.1",
+     "buildVersion": "988",
+     "date": "2026-09-13T05:07:20Z",
+     "downloadURL": "https://github.com/aeharding/voyager/releases/download/2.49.1/Voyager-iOS-2.49.1.ipa",
+     "size": 8232319,
+     "minOSVersion": "15.0",
+     "localizedDescription": "Version 2.49.1."
+    }
+   ],
+   "appPermissions": {
+    "entitlements": [],
+    "privacy": {}
+   }
+  },
+  {
+   "name": "Streamyfin",
+   "bundleIdentifier": "com.fredrikburmester.streamyfin",
+   "developerName": "streamyfin",
+   "subtitle": "Films and series from your own Jellyfin server.",
+   "localizedDescription": "Films and series from your own Jellyfin server.\n\nOpen source: https://github.com/streamyfin/streamyfin",
+   "iconURL": "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/e1/9e/5d/e19e5d72-57b0-180c-d58b-bd972801f633/icon-ios-liquid-glass-0-0-1x_U007epad-0-1-sRGB-85-220.png/512x512bb.jpg",
+   "tintColor": "7B1FA2",
+   "category": "photo-video",
+   "screenshotURLs": [],
+   "versions": [
+    {
+     "version": "0.55.2",
+     "buildVersion": "304",
+     "date": "2026-10-09T13:33:01Z",
+     "downloadURL": "https://github.com/streamyfin/streamyfin/releases/download/v0.55.2/streamyfin-ios.ipa",
+     "size": 73761532,
+     "minOSVersion": "16.4",
+     "localizedDescription": "Version 0.55.2."
+    }
+   ],
+   "appPermissions": {
+    "entitlements": [],
+    "privacy": {}
+   }
+  },
+  {
+   "name": "Jellify",
+   "bundleIdentifier": "com.cosmonautical.jellify",
+   "developerName": "Jellify-Music",
+   "subtitle": "Music from your own Jellyfin server, in another dress.",
+   "localizedDescription": "Music from your own Jellyfin server, in another dress.\n\nOpen source: https://github.com/Jellify-Music/App",
+   "iconURL": "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/bd/86/6a/bd866a04-7caf-e2f5-e9ad-cb78c5de2489/teal-icon-composer-0-0-1x_U007epad-0-1-sRGB-85-220.png/512x512bb.jpg",
+   "tintColor": "887BFF",
+   "category": "entertainment",
+   "screenshotURLs": [],
+   "versions": [
+    {
+     "version": "1.4.2",
+     "buildVersion": "320",
+     "date": "2026-11-27T20:10:56Z",
+     "downloadURL": "https://github.com/Jellify-Music/App/releases/download/1.4.2/Jellify-1.4.2.ipa",
+     "size": 39944188,
+     "minOSVersion": "16.4",
+     "localizedDescription": "Version 1.4.2."
+    }
+   ],
+   "appPermissions": {
+    "entitlements": [],
+    "privacy": {}
+   }
+  },
+  {
+   "name": "Audiobookshelf",
+   "bundleIdentifier": "com.audiobookshelf.app",
+   "developerName": "advplyr",
+   "subtitle": "Audiobooks and podcasts from your own server.",
+   "localizedDescription": "Audiobooks and podcasts from your own server.\n\nOpen source: https://github.com/advplyr/audiobookshelf-app",
+   "iconURL": "https://github.com/advplyr.png?size=256",
+   "tintColor": "CD9D49",
+   "category": "entertainment",
+   "screenshotURLs": [],
+   "versions": [
+    {
+     "version": "0.14.2",
+     "buildVersion": "48",
+     "date": "2026-09-27T22:52:13Z",
+     "downloadURL": "https://github.com/advplyr/audiobookshelf-app/releases/download/v0.14.2-beta/Audiobookshelf.ipa",
+     "size": 9305678,
+     "minOSVersion": "14.0",
+     "localizedDescription": "Version 0.14.2."
+    }
+   ],
+   "appPermissions": {
+    "entitlements": [],
+    "privacy": {}
+   }
+  },
+  {
+   "name": "TrollSpeed",
+   "bundleIdentifier": "ch.xxtou.hudapp",
+   "developerName": "Lessica",
+   "subtitle": "The network's speed, always on the screen.",
+   "localizedDescription": "The network's speed, always on the screen.\n\nOpen source: https://github.com/Lessica/TrollSpeed",
+   "iconURL": "https://github.com/Lessica.png?size=256",
+   "tintColor": "2E7D32",
+   "category": "utilities",
+   "screenshotURLs": [],
+   "versions": [
+    {
+     "version": "2.0-13",
+     "buildVersion": "e8c9f352",
+     "date": "2026-04-14T20:46:31Z",
+     "downloadURL": "https://github.com/Lessica/TrollSpeed/releases/download/v2.0-13/TrollSpeed_2.0-13.tipa",
+     "size": 163946,
+     "minOSVersion": "9.0",
+     "localizedDescription": "Version 2.0-13."
+    }
+   ],
+   "appPermissions": {
+    "entitlements": [],
+    "privacy": {}
+   }
+  }
+ ],
+ "news": []
+}

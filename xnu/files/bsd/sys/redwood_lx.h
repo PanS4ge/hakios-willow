@@ -56,6 +56,24 @@ unsigned lx_os_option(const char *name);
 int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
 /* the processor that runs the radio's firmware: started, and up when this returns; 0 or an errno */
 int	 lx_os_rproc_boot(void);
+/*
+ * willow (bsd/dev/willow_wlan.c): the firmware told how the copy engines are set up, if `pipes' says, and then
+ * which mode to be in (0: mission, 4: off). 0 when it has taken both, or an errno.
+ */
+struct lx_radio_pipes {
+	const unsigned *pipes;					/* five numbers each: engine, direction, entries, largest, flags */
+	unsigned pipe_count;
+	const unsigned *services;				/* three: service, direction, engine */
+	unsigned service_count;
+	const unsigned short *shadows;				/* two: engine, register */
+	unsigned shadow_count;
+};
+int	 lx_os_radio_mode(unsigned mode, const struct lx_radio_pipes *pipes);
+/* which of the copy engines' interrupt lines are up now (bit N: engine N's); `set_up` once, before the first look */
+unsigned lx_os_radio_lines(int set_up);
+/* one of the radio's registers, which may be asleep: 1, or 0 and nothing read or written */
+int	 lx_os_radio_read(const volatile void *at, unsigned *value);
+int	 lx_os_radio_write(volatile void *at, unsigned value);
 /* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */
 int	 lx_os_radio_address(unsigned char *address);
 /*

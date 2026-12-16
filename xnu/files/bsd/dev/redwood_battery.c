@@ -40,7 +40,14 @@ struct loader_battery {
 	uint32_t flags;
 	int32_t soc_percent, voltage_mv, current_ma, temperature_c;
 	uint32_t charger_action, polls, failures, reserved;
+	/* willow: the PMI632's own gauge, from a loader of 2026-12-16 or later (`size' says whether it is there) */
+	uint32_t gauge_valid;
+	int32_t gauge_current_ma;       /* out of the battery; below 0 while it takes charge */
+	int32_t gauge_charge_uah, gauge_full_uah, gauge_ocv_mv;
 };
+#define LOADER_BATTERY_SIZE_1   __offsetof(struct loader_battery, gauge_valid)
+
+extern void RedwoodBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/RedwoodBattery.cpp */
 
 static volatile struct loader_battery *shared_battery;
 static int battery_soc_percent = -1, battery_voltage_mv = -1, battery_current_ma;
@@ -88,7 +95,10 @@ battery_snapshot(struct loader_battery *out)
 		before = shared_battery->sequence;
 		if (before & 1) continue;
 		__asm__ volatile ("dmb ishld" ::: "memory");
-		memcpy(out, (const void *)(uintptr_t)shared_battery, sizeof(*out));
+		uint32_t size = shared_battery->size < sizeof(*out) ? shared_battery->size : sizeof(*out);
+
+		bzero(out, sizeof(*out));
+		memcpy(out, (const void *)(uintptr_t)shared_battery, size);
 		__asm__ volatile ("dmb ishld" ::: "memory");
 		after = shared_battery->sequence;
 		if (before == after && !(after & 1)) return true;
@@ -96,13 +106,15 @@ battery_snapshot(struct loader_battery *out)
 	return false;
 }
 
+static void willow_battery_count(const struct loader_battery *sample);
+
 static void
 battery_poll(void)
 {
 	struct loader_battery sample;
 
 	if (!battery_snapshot(&sample) || sample.magic != LOADER_BATTERY_MAGIC ||
-	    sample.version != LOADER_BATTERY_VERSION || sample.size < sizeof(sample) ||
+	    sample.version != LOADER_BATTERY_VERSION || sample.size < LOADER_BATTERY_SIZE_1 ||
 	    !(sample.flags & LOADER_BATTERY_VALID) || sample.soc_percent < 0 || sample.soc_percent > 100) {
 		battery_failures++;
 		return;
@@ -118,6 +130,7 @@ battery_poll(void)
 	battery_charger_action = (int)sample.charger_action;
 	battery_charger_regs = sample.reserved;
 	battery_updates++;
+	willow_battery_count(&sample);
 }
 
 /*
@@ -136,7 +149,6 @@ SYSCTL_INT(_kern_redwood, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_INT(_kern_redwood, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
 
-extern void RedwoodBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/RedwoodBattery.cpp */
 
 void
 redwood_battery_report(const struct redwood_battery_state *b)
@@ -164,6 +176,211 @@ redwood_battery_report(const struct redwood_battery_state *b)
 	battery_source_dsp = 1;
 	battery_updates++;
 	RedwoodBatteryReport(b, sizeof(*b));
+}
+
+/*
+ * ---- willow: where the charge goes (2026-12-16) ----
+ *
+ * With every reading (5 s) the gauge's current is added up, apart for the screen on and off, since the
+ * cable was pulled (or since the start); every five minutes a line goes into a history of two days. All of
+ * it is read by the page Willow in iOS's Settings (userland/src/willow_settings.m):
+ *
+ *   kern.redwood.willow_battery_ma        out of the battery now (below 0: into it), averaged over a minute
+ *   ..._mw                                the same in mW
+ *   ..._charge_mah, ..._full_mah, ..._ocv_mv     as the loader's count has them
+ *   ..._since_s                           how long on battery; 0 on a charger
+ *   ..._lit_s, ..._lit_ma, ..._dark_s, ..._dark_ma       of that with the screen on and off: how long, and
+ *                                         the average current
+ *   ..._left_min                          how long it lasts at the last half hour's average (-1 not known)
+ *   kern.redwood.willow_battery_history   struct battery_point, the oldest first
+ *
+ * And iOS itself: the readings make the power source RedwoodBattery (iokit/Kernel/RedwoodBattery.cpp), as
+ * the DSP's do on the other phone, so that powerd, Settings > Battery, the battery's widget and Low Power
+ * Mode know of a battery. It is told when something of it changes and else once a minute (five with the
+ * screen off), not every 5 s: each time wakes powerd. Boot-arg willow_power_source=0: not told, as before.
+ */
+struct battery_point {
+	uint32_t when;                  /* seconds since 1970 */
+	int16_t ma;                     /* the average out of the battery since the point before */
+	uint16_t mv;
+	uint8_t percent, celsius;
+	uint8_t lit;                    /* for how much of the time the screen was on, percent */
+	uint8_t charger;
+};
+#define BATTERY_POINTS          576     /* of five minutes: 48 hours */
+#define BATTERY_POINT_S         300
+
+static struct battery_point battery_points[BATTERY_POINTS];
+static uint32_t battery_point_count;
+static int wb_ma, wb_mw, wb_charge_mah = -1, wb_full_mah = -1, wb_ocv_mv = -1, wb_since_s, wb_lit_s, wb_lit_ma, wb_dark_s,
+    wb_dark_ma, wb_left_min = -1;
+
+#define WB_INT(name, variable, text) \
+	SYSCTL_INT(_kern_redwood, OID_AUTO, name, CTLFLAG_RD | CTLFLAG_LOCKED, &variable, 0, text)
+WB_INT(willow_battery_ma, wb_ma, "out of the battery, mA, averaged over a minute (below 0: into it)");
+WB_INT(willow_battery_mw, wb_mw, "the same in mW");
+WB_INT(willow_battery_charge_mah, wb_charge_mah, "what is left in the battery, mAh (-1 not known)");
+WB_INT(willow_battery_full_mah, wb_full_mah, "what a full battery holds, mAh (-1 not known)");
+WB_INT(willow_battery_ocv_mv, wb_ocv_mv, "the cell's voltage without the drop across its resistance, mV");
+WB_INT(willow_battery_since_s, wb_since_s, "seconds on battery since the cable was pulled (0: on a charger)");
+WB_INT(willow_battery_lit_s, wb_lit_s, "... of them with the screen on");
+WB_INT(willow_battery_lit_ma, wb_lit_ma, "... and the average current in those, mA");
+WB_INT(willow_battery_dark_s, wb_dark_s, "... with the screen off");
+WB_INT(willow_battery_dark_ma, wb_dark_ma, "... and the average current in those, mA");
+WB_INT(willow_battery_left_min, wb_left_min, "minutes left at the last half hour's average current (-1 not known)");
+
+static int
+sysctl_battery_history SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t count = battery_point_count, n = count < BATTERY_POINTS ? count : BATTERY_POINTS;
+	uint32_t first = count - n;
+	int error = 0;
+
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, (n + 1) * sizeof(battery_points[0]));
+	}
+	for (uint32_t i = 0; i < n && error == 0; i++) {
+		error = SYSCTL_OUT(req, &battery_points[(first + i) % BATTERY_POINTS], sizeof(battery_points[0]));
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_redwood, OID_AUTO, willow_battery_history, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_battery_history, "S,battery_point", "the battery over the last two days, a point every five minutes");
+
+int willow_display_is_dark(void);
+
+static void
+willow_battery_tell_ios(const struct loader_battery *sample, uint64_t now_s, bool dark)
+{
+	static int last_percent = -1, last_external = -1, last_status = -1, wanted = -1;
+	static uint64_t last_told;
+	uint32_t state = (sample->reserved >> 16) & 7, aicl_ma = ((sample->reserved >> 8) & 0xff) * 50;
+	struct redwood_battery_state b = { .size = sizeof(b) };
+
+	if (wanted < 0) {
+		uint32_t on = 1;
+
+		PE_parse_boot_argn("willow_power_source", &on, sizeof(on));
+		wanted = on != 0;
+	}
+	b.external = (sample->flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
+	/* the PMI632's charger: 1 to 4 trickle, pre, full on, taper: charging; 5 done; 0, 6, 7 not */
+	b.status = !b.external ? 2 : (state == 5 || sample->soc_percent >= 100) ? 4 : (state >= 1 && state <= 4) ? 1 : 3;
+	if (!wanted || (sample->soc_percent == last_percent && b.external == last_external && b.status == last_status &&
+	    now_s - last_told < (dark ? 300 : 60))) {
+		return;
+	}
+	last_percent = sample->soc_percent;
+	last_external = b.external;
+	last_status = b.status;
+	last_told = now_s;
+	b.percent_hundredths = sample->soc_percent * 100;
+	b.voltage_uv = battery_voltage_mv * 1000;
+	b.current_ua = -(sample->gauge_valid ? sample->gauge_current_ma : sample->current_ma) * 1000;
+	b.temperature_hundredths = sample->temperature_c * 100;
+	b.present = (sample->flags & LOADER_BATTERY_PRESENT) != 0;
+	if (sample->gauge_valid) {
+		b.charge_uah = sample->gauge_charge_uah > 0 ? sample->gauge_charge_uah : 0;
+		b.full_uah = sample->gauge_full_uah;
+	}
+	b.design_uah = 4000000;
+	if (b.external) {
+		b.usb_type = aicl_ma <= 500 ? 1 : 2;    /* a computer's port, or a charger: by what the input limit settled at */
+		b.usb_voltage_uv = 5000000;
+		b.usb_current_ua = (int32_t)aicl_ma * 1000;
+	}
+	RedwoodBatteryReport(&b, sizeof(b));
+}
+
+static void
+willow_battery_count(const struct loader_battery *sample)
+{
+	static uint64_t last_us, lit_us, dark_us, since_us, point_us, point_lit_us;
+	static int64_t lit_mas, dark_mas, point_mas;    /* mA x us, added up */
+	static int64_t minute_x16, half_hour_x16;
+	static bool counted, on_charger = true;
+	uint64_t ns, now_us;
+	bool dark = willow_display_is_dark() != 0, charger = (sample->flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
+	int ma = sample->gauge_valid ? sample->gauge_current_ma : sample->current_ma;
+	uint64_t passed;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	now_us = ns / 1000;
+	if (!counted) {
+		counted = true;
+		last_us = point_us = since_us = now_us;
+		minute_x16 = half_hour_x16 = (int64_t)ma * 16;
+		on_charger = charger;
+	}
+	passed = now_us - last_us;
+	last_us = now_us;
+	if (charger != on_charger) {
+		/* the cable in or out: the count begins again */
+		on_charger = charger;
+		lit_us = dark_us = 0;
+		lit_mas = dark_mas = 0;
+		since_us = now_us;
+		half_hour_x16 = minute_x16 = (int64_t)ma * 16;
+		passed = 0;
+	}
+	minute_x16 += ((int64_t)ma * 16 - minute_x16) / 12;             /* (12 readings of 5 s) */
+	half_hour_x16 += ((int64_t)ma * 16 - half_hour_x16) * 2 / 360;  /* (with a minute's rounding lost: near enough) */
+	if (dark) {
+		dark_us += passed;
+		dark_mas += (int64_t)passed * ma;
+	} else {
+		lit_us += passed;
+		lit_mas += (int64_t)passed * ma;
+		point_lit_us += passed;
+	}
+	point_mas += (int64_t)passed * ma;
+
+	wb_ma = (int)(minute_x16 / 16);
+	wb_mw = battery_voltage_mv > 0 ? (int)((int64_t)wb_ma * battery_voltage_mv / 1000) : 0;
+	if (sample->gauge_valid) {
+		wb_charge_mah = sample->gauge_charge_uah >= 0 ? sample->gauge_charge_uah / 1000 : -1;
+		wb_full_mah = sample->gauge_full_uah / 1000;
+		wb_ocv_mv = sample->gauge_ocv_mv;
+	}
+	wb_since_s = charger ? 0 : (int)((now_us - since_us) / 1000000);
+	wb_lit_s = charger ? 0 : (int)(lit_us / 1000000);
+	wb_dark_s = charger ? 0 : (int)(dark_us / 1000000);
+	wb_lit_ma = lit_us > 0 ? (int)(lit_mas / (int64_t)lit_us) : 0;
+	wb_dark_ma = dark_us > 0 ? (int)(dark_mas / (int64_t)dark_us) : 0;
+	{
+		int average = wb_since_s >= 300 ? (int)((lit_mas + dark_mas) / (int64_t)(lit_us + dark_us)) : 0;
+		int recent = (int)(half_hour_x16 / 16);
+
+		/* the last half hour's, held within a factor of three of the whole time's: a minute of a game is no forecast */
+		if (average > 0) {
+			recent = recent < average / 3 ? average / 3 : recent > average * 3 ? average * 3 : recent;
+		}
+		wb_left_min = !charger && average > 0 && recent > 0 && wb_charge_mah >= 0 ?
+		    (int)((int64_t)wb_charge_mah * 60 / recent) : -1;
+	}
+
+	if (now_us - point_us >= BATTERY_POINT_S * 1000000ULL) {
+		struct battery_point *point = &battery_points[battery_point_count % BATTERY_POINTS];
+		uint64_t length = now_us - point_us;
+		clock_sec_t seconds;
+		clock_usec_t micro;
+		int64_t average = point_mas / (int64_t)length;
+
+		clock_get_calendar_microtime(&seconds, &micro);
+		point->when = (uint32_t)seconds;
+		point->ma = (int16_t)(average > 32767 ? 32767 : average < -32768 ? -32768 : average);
+		point->mv = (uint16_t)(battery_voltage_mv > 0 ? battery_voltage_mv : 0);
+		point->percent = (uint8_t)sample->soc_percent;
+		point->celsius = (uint8_t)(sample->temperature_c > 0 ? sample->temperature_c : 0);
+		point->lit = (uint8_t)(point_lit_us * 100 / length);
+		point->charger = charger;
+		battery_point_count++;
+		point_us = now_us;
+		point_mas = 0;
+		point_lit_us = 0;
+	}
+	willow_battery_tell_ios(sample, now_us / 1000000, dark);
 }
 
 static void
@@ -202,7 +419,7 @@ redwood_battery_init(void)
 	page = ml_io_map((vm_offset_t)(shared_pa & ~(LOADER_PAGE_SIZE - 1)), LOADER_PAGE_SIZE);
 	shared_battery = (volatile struct loader_battery *)(page + (shared_pa & (LOADER_PAGE_SIZE - 1)));
 	if (shared_battery->magic != LOADER_BATTERY_MAGIC || shared_battery->version != LOADER_BATTERY_VERSION ||
-	    shared_battery->size < sizeof(struct loader_battery)) {
+	    shared_battery->size < LOADER_BATTERY_SIZE_1) {
 		printf("battery: bad xnuloader cache at %#llx (magic %#llx version %u size %u)\n", shared_pa,
 		    shared_battery->magic, shared_battery->version, shared_battery->size);
 		return;
@@ -210,6 +427,32 @@ redwood_battery_init(void)
 	printf("battery: Qualcomm UEFI cache at pa %#llx; polling every 5 seconds\n", shared_pa);
 	if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
+
+/*
+ * willow: this run's log for anybody who reads it (Settings > Willow > Logs): kern.redwood.willow_log, the same
+ * text that the loader writes to the flash every 20 seconds.
+ */
+extern uint32_t willow_log_read(uint32_t at, char *out, uint32_t len);          /* osfmk/arm64/loader_return.c */
+
+static int
+sysctl_willow_log SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char piece[256];
+	uint32_t at = 0, n;
+	int error = 0;
+
+	if (req->oldptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, NULL, 2u << 20);
+	}
+	while (error == 0 && (n = willow_log_read(at, piece, sizeof(piece))) != 0) {
+		error = SYSCTL_OUT(req, piece, n);
+		at += n;
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_redwood, OID_AUTO, willow_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_willow_log, "S,log",
+    "this run's log so far");
 
 /* ---- willow: PMIC registers by hand, and the backlight ------------------------------------------- */
 
@@ -742,6 +985,116 @@ SYSCTL_QUAD(_kern_redwood, OID_AUTO, display_power, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_QUAD(_kern_redwood, OID_AUTO, display_power_requests, CTLFLAG_RD | CTLFLAG_LOCKED, &display_power_requests,
     "display power requests seen");
 
+/*
+ * willow: the picture not read while nobody sees it (2026-12-16, a trial: off unless asked for).
+ *
+ * "Screen off" is the backlight alone: the panel and the display engine (MDSS, "DPU" 5.4) go on as UEFI left
+ * them, and 60 times a second the whole picture, 10 MB, is read out of the memory -- 600 MB a second for a dark
+ * screen. With kern.redwood.willow_scanout=1 the layer mixer is told, with the light off, to show its border
+ * colour (black) and no layer, so that no pipe reads anything; with the light on it gets back exactly what it
+ * had. Two registers of one control path: which layers the mixer has (CTL_LAYER) and "take it from the next
+ * frame on" (CTL_FLUSH). Every register is read carefully first (willow_try_read32); if the path that feeds
+ * the mixer is not found, nothing is written.
+ *   2: only look: the control paths and the mixer said in the log.
+ *   kern.redwood.willow_scanout_state   1: no layer now; 0: as UEFI left it; -1: not possible here
+ */
+#define WILLOW_MDP              0x05e00000UL
+#define WILLOW_MDP_SIZE         0x84000UL
+#define MDP_CTL(n)              (0x2000u + 0x200u * (n))
+#define MDP_CTLS                6
+#define CTL_LAYER_0             0x00            /* the mixer 0's layers; bit 24: its border colour behind them */
+#define CTL_LAYER_EXT_0         0x40            /* ... more of them */
+#define CTL_LAYER_EXT2_0        0x70
+#define CTL_FLUSH               0x18
+#define CTL_LAYER_BORDER        (1u << 24)
+#define CTL_FLUSH_MIXER_0       (1u << 6)
+#define CTL_FLUSH_CTL           (1u << 17)
+
+extern bool willow_try_read32(const volatile uint32_t *at, uint32_t *value);       /* willow_wlan.c */
+void willow_display_changed(void);                                                 /* redwood_osm.c */
+
+static int scanout_wanted, scanout_state;
+static vm_offset_t mdp;
+static uint32_t scanout_ctl, scanout_kept[3];
+
+static bool
+mdp_read(uint32_t at, uint32_t *value)
+{
+	return willow_try_read32((const volatile uint32_t *)(mdp + at), value);
+}
+
+static void
+willow_scanout(bool on)
+{
+	static const uint32_t layers[3] = { CTL_LAYER_0, CTL_LAYER_EXT_0, CTL_LAYER_EXT2_0 };
+	uint32_t found = MDP_CTLS, kept[3] = { 0, 0, 0 }, value;
+
+	if (on) {
+		if (scanout_state == 1) {
+			for (int i = 0; i < 3; i++) {
+				*(volatile uint32_t *)(mdp + scanout_ctl + layers[i]) = scanout_kept[i];
+			}
+			__builtin_arm_dsb(0xf);
+			*(volatile uint32_t *)(mdp + scanout_ctl + CTL_FLUSH) = CTL_FLUSH_MIXER_0 | CTL_FLUSH_CTL;
+			__builtin_arm_dsb(0xf);
+			scanout_state = 0;
+		}
+		return;
+	}
+	if (scanout_wanted == 0 || scanout_state != 0 || !bus_setup()) {        /* (bus_setup: only on willow) */
+		return;
+	}
+	if (mdp == 0) {
+		mdp = ml_io_map(WILLOW_MDP, WILLOW_MDP_SIZE);
+	}
+	for (uint32_t n = 0; n < MDP_CTLS; n++) {
+		uint32_t flush = 0;
+
+		if (!mdp_read(MDP_CTL(n) + CTL_LAYER_0, &value) || !mdp_read(MDP_CTL(n) + CTL_FLUSH, &flush)) {
+			printf("display: the display engine's control path %u does not answer: the picture stays\n", n);
+			scanout_state = -1;
+			return;
+		}
+		if (scanout_wanted == 2) {
+			printf("display: control path %u: layers of mixer 0 %#010x, flush %#x\n", n, value, flush);
+		}
+		if ((value & ~CTL_LAYER_BORDER) != 0 && found == MDP_CTLS) {
+			found = n;
+		}
+	}
+	if (scanout_wanted == 2) {
+		return;
+	}
+	if (found == MDP_CTLS || !mdp_read(MDP_CTL(found) + CTL_LAYER_0, &kept[0]) ||
+	    !mdp_read(MDP_CTL(found) + CTL_LAYER_EXT_0, &kept[1]) || !mdp_read(MDP_CTL(found) + CTL_LAYER_EXT2_0, &kept[2])) {
+		printf("display: no control path feeds mixer 0: the picture stays\n");
+		scanout_state = -1;
+		return;
+	}
+	scanout_ctl = MDP_CTL(found);
+	for (int i = 0; i < 3; i++) {
+		scanout_kept[i] = kept[i];
+		*(volatile uint32_t *)(mdp + scanout_ctl + layers[i]) = i == 0 ? CTL_LAYER_BORDER : 0;
+	}
+	__builtin_arm_dsb(0xf);
+	*(volatile uint32_t *)(mdp + scanout_ctl + CTL_FLUSH) = CTL_FLUSH_MIXER_0 | CTL_FLUSH_CTL;
+	__builtin_arm_dsb(0xf);
+	scanout_state = 1;
+	{
+		static int said;
+
+		if (said++ < 4) {
+			printf("display: the light is off and the picture is not read (control path %u, its layers were %#x %#x %#x)\n",
+			    found, kept[0], kept[1], kept[2]);
+		}
+	}
+}
+
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_scanout, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &scanout_wanted, 0,
+    "1: with the screen off the display engine reads no picture; 2: only look at its registers");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_scanout_state, CTLFLAG_RD | CTLFLAG_LOCKED, &scanout_state, 0,
+    "1: no picture is read now; 0: it is; -1: not possible here");
+
 /* from the framebuffer (iokit/Kernel/MiniIOMobileFramebuffer.cpp), selector 12: RequestPowerChange */
 void redwood_display_power(uint64_t arg0, uint64_t arg1, uint32_t count);
 
@@ -786,7 +1139,9 @@ redwood_display_power(uint64_t arg0, uint64_t arg1, uint32_t count)
 			backlight_mode_kept = mode;
 			ktd_write(0x02, 0x98);                          /* the chip's boost off */
 		}
-	} else if ((display_dark = false), backlight_get() == 0) {
+		willow_scanout(false);
+		willow_display_changed();
+	} else if ((display_dark = false), willow_scanout(true), willow_display_changed(), backlight_get() == 0) {
 		if (backlight_mode_kept >= 0) {
 			ktd_write(0x02, (uint8_t)backlight_mode_kept);
 		}
@@ -1070,7 +1425,7 @@ sysctl_willow_vibrate SYSCTL_HANDLER_ARGS
 
 SYSCTL_INT(_kern_redwood, OID_AUTO, willow_amp, CTLFLAG_RD | CTLFLAG_LOCKED, &willow_amp, 0,
     "the speaker amplifier that answers: 1 MAX98927, 2 TAS2562, 4 TAS2563 (-1 not looked)");
-SYSCTL_PROC(_kern_redwood, OID_AUTO, willow_vibrate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+SYSCTL_PROC(_kern_redwood, OID_AUTO, willow_vibrate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
     sysctl_willow_vibrate, "I", "write N: N ms of vibration (a test); read: vibrations played");
 SYSCTL_QUAD(_kern_redwood, OID_AUTO, willow_haptic_frames, CTLFLAG_RD | CTLFLAG_LOCKED, &vib_frames,
     "samples iOS has written to /dev/redwood-haptic");

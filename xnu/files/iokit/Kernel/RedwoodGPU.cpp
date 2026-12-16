@@ -68,6 +68,7 @@ void redwood_osm_report(void);
 void redwood_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void redwood_gpu_report(const char * why);
 bool redwood_gpu_recover(void);
+int32_t redwood_gpu_stuck(void);
 void redwood_gpu_stop(void);
 
 void RedwoodGPUStart(void);
@@ -202,6 +203,7 @@ struct redwood_worked {
 #define GPU_SUBMIT_CMDS         128
 #define GPU_SUBMIT_BOS          8192
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
+#define GPU_STUCK_MS            2000            /* the core has finished nothing for so long: it has stopped */
 #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
 #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
 /*
@@ -245,6 +247,16 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 			}
 			return true;
 		}
+		/*
+		 * A core that has finished nothing for two seconds has stopped (the willow's says how long it
+		 * has not). Whoever waits first finds it out, whatever its own patience: the picture stands
+		 * still meanwhile. It is started again, and what it had been given is given up.
+		 */
+		if (!gGPUReported && redwood_gpu_stuck() >= GPU_STUCK_MS) {
+			redwood_gpu_report("no answer");
+			gGPUReported = !redwood_gpu_recover();
+			return false;
+		}
 		if (mach_absolute_time() - began >= patience || gGPUReported) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
@@ -260,7 +272,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	 * this run: a GPU that may yet write memory of ours is given nothing more. Either way this
 	 * wait has failed, and says so: the submission did not finish.
 	 */
-	if (milliseconds >= 1000 && !gGPUReported) {
+	if (milliseconds >= 1000 && !gGPUReported && redwood_gpu_stuck() < 0) {
 		redwood_gpu_report("no answer");
 		gGPUReported = !redwood_gpu_recover();
 	}

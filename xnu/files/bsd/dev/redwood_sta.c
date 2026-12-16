@@ -44,6 +44,7 @@ static bool sta_on;                             /* the radio's power, as last as
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
+static bool asked_clean;         /* the network is gone by itself: the driver's station is to be taken down */
 static struct redwood_sta_scan asked_scan_what;
 static struct redwood_sta_join asked_join_what;
 static struct redwood_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
@@ -73,11 +74,11 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		const struct redwood_sta_ops *ops;
-		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false;
+		bool power = false, power_on = false, leave = false, clean = false, do_join = false, do_scan = false;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan)) {
+		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan || asked_clean)) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT);
 		}
 		ops = sta_ops;
@@ -89,6 +90,8 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		} else if (asked_leave) {
 			leave = true;
 			asked_leave = false;
+		} else if (asked_clean) {
+			clean = true;
 		} else if (asked_join) {
 			do_join = true;
 			join = asked_join_what;
@@ -99,10 +102,13 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			scan = asked_scan_what;
 			asked_scan = false;
 		}
+		asked_clean = false;            /* (each of the others but a scan clears the old station away too) */
 		sta_calls = true;
 		lck_mtx_unlock(&sta_lock);
 
-		if (power) {
+		if (clean) {
+			ops->leave();
+		} else if (power) {
 			struct redwood_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 			bool was_joined = false;
 
@@ -199,9 +205,18 @@ redwood_sta_attach(const struct redwood_sta_ops *ops)
 	redwood_apple80211_event(REDWOOD_STA_POWER, 1);
 }
 
+/*
+ * The access point has shown us the door. The driver's own idea of the station goes too (2026-12-16: it stayed, the
+ * radio went on sending, and the access point answered every second that it does not know us, reason 6 -- which
+ * then also stood in for its answer to the next join).
+ */
 void
 redwood_sta_lost(int error)
 {
+	lck_mtx_lock(&sta_lock);
+	asked_clean = true;
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_ops);
 	redwood_apple80211_event(REDWOOD_STA_LINK, error != 0 ? error : ECONNRESET);
 }
 

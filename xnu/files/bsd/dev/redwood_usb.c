@@ -55,6 +55,8 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/param.h>
+#include <sys/sysctl.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/redwood_input.h>
 #include <sys/redwood_net.h>
@@ -485,7 +487,7 @@ static void
 ncm_link_state(bool up)
 {
 	if (ncm_attached) {
-		redwood_net_link_state(up);
+		redwood_net_link_state(&ncm_link, up);
 	}
 }
 
@@ -544,6 +546,31 @@ ncm_set_alternate(uint32_t alternate)
 	printf("usb: the network adapter's data interface: setting %u (%s)\n", alternate,
 	    alternate == 1 ? "THE CABLE IS IN" : "unplugged");
 	ncm_link_state(alternate == 1 && ncm_configured);
+}
+
+/*
+ * CLEAR_FEATURE(ENDPOINT_HALT): the host has had an error on this endpoint (it happens: a long block, the memory
+ * busy), given the block up and starts at DATA0 again, and so must the controller. Until 2026-12-16 this was
+ * answered "taken" and nothing done: the next packet came with the other toggle, the host threw it away as one
+ * it had, reset the port, and the adapter never came back.
+ */
+static void
+ncm_unhalt(uint32_t n)
+{
+	if (!ncm_configured || n < EP_NOTIFY || n > EP_BULK_IN) {
+		return;
+	}
+	ncm_end(n);
+	ep_cmd(n, DEPCMD_CLEARSTALL, 0, 0, 0);
+	if (ncm_alternate != 1) {
+		return;
+	}
+	if (n == EP_BULK_OUT) {
+		ncm_receive_start();
+	} else if (n == EP_NOTIFY) {
+		ncm_notify();
+	}
+	/* (bulk IN: ncm_send() goes on with the next frames; those of the lost block TCP sends again) */
 }
 
 /* A bus reset or a new configuration: nothing configured, nothing connected. */
@@ -615,7 +642,7 @@ ncm_receive(const uint8_t *block, uint32_t length)
 			}
 			if (at + size <= length && size <= REDWOOD_NET_FRAME_MAX) {
 				frames++;
-				redwood_net_input(block + at, size);
+				redwood_net_input(&ncm_link, block + at, size);
 			}
 		}
 		ndp = le16(block + ndp + 6);
@@ -701,6 +728,11 @@ static void
 ncm_event(uint32_t ep, uint32_t type)
 {
 	if (type != 1 || ep > EP_BULK_IN || !ncm_busy[ep]) {
+		return;
+	}
+	/* (the last word of a transfer that was ended and begun anew meanwhile: the new one's TRB is still the controller's) */
+	to_memory(ncm_dma + NCM_TRB(ep), 16);
+	if (((volatile uint32_t *)(ncm_dma + NCM_TRB(ep)))[3] & TRB_HWO) {
 		return;
 	}
 	ncm_busy[ep] = false;
@@ -881,18 +913,46 @@ ep0_answer(const uint8_t *setup, uint8_t *out)
 		}
 		return 0;
 	}
+	if (ncm && type == 0x02 && request == 1 && value == 0) {        /* CLEAR_FEATURE(ENDPOINT_HALT) */
+		ncm_unhalt((index & 0xf) * 2 + (index >> 7 & 1));
+		return 0;
+	}
 	if ((type == 0x01 && request == 11) || ((type & 0x7f) <= 2 && (request == 1 || request == 3))) {
 		return 0;                               /* SET_INTERFACE, CLEAR_FEATURE, SET_FEATURE: taken, nothing to do */
 	}
 	return -1;
 }
 
+static uint64_t ep0_reset_at;           /* ms: the last bus reset after which no SETUP has come yet, or 0 */
+static bool ep0_dead;                   /* no transfer waits for a SETUP: the controller is to be started over */
+
+static uint64_t
+now_ms(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+static void
+ep0_await_setup(void)
+{
+	uint32_t status;
+
+	ep0_state = EP0_SETUP;
+	status = ep0_setup_start();
+	if (status != 0) {
+		printf("usb: endpoint 0: no transfer for the next SETUP (%#x)\n", status);
+		ep0_dead = true;
+	}
+}
+
 static void
 ep0_stall_and_restart(void)
 {
 	ep_cmd(0, DEPCMD_SETSTALL, 0, 0, 0);
-	ep0_state = EP0_SETUP;
-	ep0_setup_start();
+	ep0_await_setup();
 }
 
 /* A SETUP packet has come: answered, its data stage started, or stalled. */
@@ -956,6 +1016,11 @@ ep0_event(uint32_t ep, uint32_t type, uint32_t status)
 {
 	if (type == 1) {                        /* transfer complete */
 		if (ep0_state == EP0_SETUP && ep == 0) {
+			to_memory(dma + DMA_SETUP_TRB, 16);
+			if (((volatile uint32_t *)(dma + DMA_SETUP_TRB))[3] & TRB_HWO) {
+				return;                 /* (an old transfer's end: the one for the SETUP still waits) */
+			}
+			ep0_reset_at = 0;
 			ep0_setup();
 		} else if (ep0_state == EP0_DATA) {
 			if (ep == 0) {
@@ -963,8 +1028,7 @@ ep0_event(uint32_t ep, uint32_t type, uint32_t status)
 			}
 			ep0_state = EP0_STATUS_WAIT;
 		} else if (ep0_state == EP0_STATUS) {
-			ep0_state = EP0_SETUP;
-			ep0_setup_start();
+			ep0_await_setup();
 		}
 	} else if (type == 3 && (status & 3) == DEPEVT_CONTROL_STATUS && ep0_state == EP0_STATUS_WAIT) {
 		ep0_state = EP0_STATUS;
@@ -986,9 +1050,10 @@ ep0_reset(void)
 		for (uint32_t n = 0; n < 2; n++) {
 			ep_cmd(n, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | ep0_resource[n] << 16, 0, 0, 0);
 		}
-		ep0_state = EP0_SETUP;
-		ep0_setup_start();
+		delay_for_interval(100, NSEC_PER_USEC);
+		ep0_stall_and_restart();                /* (as dwc3_ep0_stall_and_restart after a reset) */
 	}
+	ep0_reset_at = now_ms();
 }
 
 static const char *const device_events[16] = {
@@ -1106,6 +1171,180 @@ rcg_set(const char *name, uint32_t rcg, uint32_t source, uint32_t divider)
 	printf("usb: %s: command %#x, configuration %#x (%s)\n", name, rd(gcc + rcg), rd(gcc + rcg + 4),
 	    (rd(gcc + rcg) & RCG_UPDATE) ? "the switch DID NOT TAKE" : "set");
 	return !(rd(gcc + rcg) & RCG_UPDATE);
+}
+
+/*
+ * willow: the controller from its soft reset to Run/Stop: the computer sees a device plugged in. Used at the
+ * start, when the switch in Settings > HackiOS Willow is turned on again, and when nothing but this helps.
+ */
+static bool
+controller_start(void)
+{
+	uint32_t status;
+	int i;
+
+	ep0_dead = false;
+	ep0_reset_at = 0;
+	ep0_configuration = 0;
+	ncm_configured = false;
+	ncm_alternate = 0;
+	ncm_notified = 0;
+	bzero(ncm_busy, sizeof(ncm_busy));
+	bzero((void *)dma, EVENT_BUFFER_SIZE);
+	to_memory(dma, EVENT_BUFFER_SIZE);
+
+	/* dwc3-msm.c, dwc3_msm_switch_utmi: no USB 3 PHY to give a pipe clock, so UTMI's stands in */
+	wr(usb + QSCRATCH_GENERAL_CFG, rd(usb + QSCRATCH_GENERAL_CFG) | PIPE_UTMI_CLK_DIS);
+	delay_for_interval(10, NSEC_PER_USEC);
+	wr(usb + QSCRATCH_GENERAL_CFG, rd(usb + QSCRATCH_GENERAL_CFG) | PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
+	wr(usb + QSCRATCH_GENERAL_CFG, rd(usb + QSCRATCH_GENERAL_CFG) & ~PIPE_UTMI_CLK_DIS);
+	/* dt: snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk, snps,disable-clk-gating */
+	wr(usb + GUSB2PHYCFG, rd(usb + GUSB2PHYCFG) & ~(GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM));
+	wr(usb + GCTL, (rd(usb + GCTL) & ~GCTL_PRTCAPDIR_MASK) | GCTL_PRTCAP_DEVICE | GCTL_DSBLCLKGTNG);
+	printf("usb: wrapper's GENERAL_CFG %#x; GUSB2PHYCFG %#x; GCTL %#x; next: the controller's soft reset (DCTL.CSFTRST)\n",
+	    rd(usb + QSCRATCH_GENERAL_CFG), rd(usb + GUSB2PHYCFG), rd(usb + GCTL));
+	wr(usb + DCTL, rd(usb + DCTL) | DCTL_CSFTRST);
+	for (i = 0; i < 500 && (rd(usb + DCTL) & DCTL_CSFTRST); i++) {
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	printf("usb: soft reset: %s after %d00 us (DCTL %#x)\n", (rd(usb + DCTL) & DCTL_CSFTRST) ? "DOES NOT END" : "done", i,
+	    rd(usb + DCTL));
+	if (rd(usb + DCTL) & DCTL_CSFTRST) {
+		return false;
+	}
+	wr(usb + DCFG, rd(usb + DCFG) & ~(7u | 0x7fu << 3));    /* high speed, address 0 */
+	wr(usb + GEVNTADRLO, (uint32_t)dma_phys);
+	wr(usb + GEVNTADRHI, (uint32_t)(dma_phys >> 32));
+	wr(usb + GEVNTSIZ, EVENT_BUFFER_SIZE);                  /* (bit 31 clear: the event interrupt not masked) */
+	wr(usb + GEVNTCOUNT, rd(usb + GEVNTCOUNT) & 0xffff);
+	event_at = 0;
+	status = ep_cmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0);
+	printf("usb: start of configuration: status %#x\n", status);
+	/* endpoint 0 both ways: control, 64-byte packets, IN on FIFO 0; transfer complete and not ready events */
+	for (uint32_t n = 0; n < 2 && status == 0; n++) {
+		status = ep_cmd(n, DEPCMD_SETEPCONFIG, 64u << 3, 1u << 8 | 1u << 10 | n << 25, 0);
+		if (status == 0) {
+			status = ep_cmd(n, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0);
+		}
+		printf("usb: endpoint 0 %s configured: status %#x\n", n ? "IN" : "OUT", status);
+	}
+	ep0_state = EP0_SETUP;
+	if (status != 0 || (status = ep0_setup_start()) != 0) {
+		printf("usb: FAILED at step 8: endpoint 0 (%#x)\n", status);
+		return false;
+	}
+	printf("usb: a transfer waits for the first SETUP packet (its resource %u)\n", rd(usb + DEPCMD(0)) >> 16 & 0x7f);
+	wr(usb + DALEPENA, 3);
+	wr(usb + DEVTEN, 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x200u | 0x800u);
+	/*
+	 * dwc3-msm.c, dwc3_override_vbus_status: the controller connects (its pull-up on D+) only with a
+	 * valid session, and here nothing tells it of the cable's VBUS but this: the wrapper's override.
+	 * The first run without it had Run/Stop on and not one event in 60 s.
+	 */
+	wr(usb + HS_PHY_CTRL, rd(usb + HS_PHY_CTRL) | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
+	printf("usb: VBUS valid told to the controller (HS_PHY_CTRL %#x)\n", rd(usb + HS_PHY_CTRL));
+	printf("usb: next: Run/Stop (DCTL %#x, DSTS %#x): the pull-up on D+, the host should see a device now\n",
+	    rd(usb + DCTL), rd(usb + DSTS));
+	wr(usb + DCTL, rd(usb + DCTL) | DCTL_RUN_STOP);
+	for (i = 0; i < 500 && (rd(usb + DSTS) & DSTS_DEVCTRLHLT); i++) {
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	printf("usb: Run/Stop: DCTL %#x, DSTS %#x (%s)\n", rd(usb + DCTL), rd(usb + DSTS),
+	    (rd(usb + DSTS) & DSTS_DEVCTRLHLT) ? "the controller is still halted" : "RUNNING, ON THE CABLE");
+	return true;
+}
+
+/* ... and off the cable: the pull-up on D+ gone, the computer sees it pulled out */
+static void
+controller_stop(void)
+{
+	ncm_reset();
+	for (uint32_t n = 0; n < 2; n++) {
+		ep_cmd(n, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | ep0_resource[n] << 16, 0, 0, 0);
+	}
+	delay_for_interval(1, NSEC_PER_MSEC);
+	wr(usb + GEVNTCOUNT, rd(usb + GEVNTCOUNT) & 0xffff);    /* (it does not halt with events waiting) */
+	wr(usb + DCTL, rd(usb + DCTL) & ~DCTL_RUN_STOP);
+	for (int i = 0; i < 200 && !(rd(usb + DSTS) & DSTS_DEVCTRLHLT); i++) {
+		wr(usb + GEVNTCOUNT, rd(usb + GEVNTCOUNT) & 0xffff);
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+}
+
+/*
+ * kern.redwood.willow_usb: 1 the phone is a network adapter for a computer (the default, after every start),
+ * 0 it only charges. willow_usb_state: 0 off, 1 no computer, 2 a computer is asking, 3 connected.
+ * willow_usb_restarts: how often the controller was started over because it had stopped answering.
+ */
+static int usb_wanted = 1, usb_state, usb_restarts;
+SYSCTL_DECL(_kern_redwood);
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_usb, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &usb_wanted, 0,
+    "the cable as a network adapter: 1 on, 0 off (charging only)");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_usb_state, CTLFLAG_RD | CTLFLAG_LOCKED, &usb_state, 0,
+    "0 off, 1 no computer, 2 a computer is asking, 3 connected");
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_usb_restarts, CTLFLAG_RD | CTLFLAG_LOCKED, &usb_restarts, 0,
+    "how often the controller was started over because it had stopped answering");
+
+/*
+ * The switch, and the watch over the controller: true if it is off. It is started over when a computer has
+ * reset the port and no SETUP packet has reached us in three seconds (the computer gives up on such a device
+ * for good and looks again only when it is plugged in anew, which is what this looks like to it), when
+ * endpoint 0 waits for nothing, or when a block for the computer has not left in ten. Six times at
+ * most without a computer taking the device in between.
+ */
+static bool
+controller_watch(uint32_t dsts)
+{
+	static bool off;
+	static unsigned tries;
+	static uint64_t sending_since, sent;
+	uint64_t now = now_ms();
+	const char *why = NULL;
+
+	if (usb_wanted == 0) {
+		if (!off) {
+			printf("usb: switched off in Settings: the computer sees the phone unplugged\n");
+			controller_stop();
+			off = true;
+		}
+		usb_state = 0;
+		return true;
+	}
+	if (off) {
+		off = false;
+		tries = 0;
+		printf("usb: switched on again\n");
+		(void)controller_start();
+		return false;
+	}
+	usb_state = ncm_alternate == 1 ? 3 : ep0_configuration != 0 || ep0_reset_at != 0 ? 2 : 1;
+	if (ncm_alternate == 1) {
+		tries = 0;
+	}
+	if (!ncm_busy[EP_BULK_IN] || ncm_count.blocks_out != sent || (dsts >> 18 & 0xf) != 0) {
+		sent = ncm_count.blocks_out;
+		sending_since = now;
+	}
+	if (ep0_dead) {
+		why = "endpoint 0 waits for nothing";
+	} else if (ep0_reset_at != 0 && now - ep0_reset_at > 3000) {
+		why = "the computer has reset the port, and nothing has come since";
+	} else if (ncm_alternate == 1 && now - sending_since > 10000) {
+		why = "a block has not left in ten seconds";
+	}
+	if (why != NULL) {
+		ep0_reset_at = 0;
+		ep0_dead = false;
+		sending_since = now;
+		if (tries++ < 6) {
+			usb_restarts++;
+			printf("usb: %s: THE CONTROLLER IS STARTED OVER (%u)\n", why, tries);
+			controller_stop();
+			delay_for_interval(300, NSEC_PER_MSEC);         /* (the computer is to notice) */
+			(void)controller_start();
+		}
+	}
+	return false;
 }
 
 static void
@@ -1291,70 +1530,21 @@ usb_thread(void *parameter, __unused wait_result_t result)
 		    ncm_attached ? "on it" : "HAS ANOTHER LINK: the frames go nowhere");
 	}
 	{
-		uint32_t status, watch = 60, said = 0;
-		int i;
+		uint32_t watch = 60, said = 0;
 
-		/* dwc3-msm.c, dwc3_msm_switch_utmi: no USB 3 PHY to give a pipe clock, so UTMI's stands in */
-		wr(usb + QSCRATCH_GENERAL_CFG, rd(usb + QSCRATCH_GENERAL_CFG) | PIPE_UTMI_CLK_DIS);
-		delay_for_interval(10, NSEC_PER_USEC);
-		wr(usb + QSCRATCH_GENERAL_CFG, rd(usb + QSCRATCH_GENERAL_CFG) | PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
-		wr(usb + QSCRATCH_GENERAL_CFG, rd(usb + QSCRATCH_GENERAL_CFG) & ~PIPE_UTMI_CLK_DIS);
-		/* dt: snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk, snps,disable-clk-gating */
-		wr(usb + GUSB2PHYCFG, rd(usb + GUSB2PHYCFG) & ~(GUSB2PHYCFG_SUSPHY | GUSB2PHYCFG_ENBLSLPM));
-		wr(usb + GCTL, (rd(usb + GCTL) & ~GCTL_PRTCAPDIR_MASK) | GCTL_PRTCAP_DEVICE | GCTL_DSBLCLKGTNG);
-		printf("usb: wrapper's GENERAL_CFG %#x; GUSB2PHYCFG %#x; GCTL %#x; next: the controller's soft reset (DCTL.CSFTRST)\n",
-		    rd(usb + QSCRATCH_GENERAL_CFG), rd(usb + GUSB2PHYCFG), rd(usb + GCTL));
-		wr(usb + DCTL, rd(usb + DCTL) | DCTL_CSFTRST);
-		for (i = 0; i < 500 && (rd(usb + DCTL) & DCTL_CSFTRST); i++) {
-			delay_for_interval(100, NSEC_PER_USEC);
-		}
-		printf("usb: soft reset: %s after %d00 us (DCTL %#x)\n", (rd(usb + DCTL) & DCTL_CSFTRST) ? "DOES NOT END" : "done", i,
-		    rd(usb + DCTL));
-		if (rd(usb + DCTL) & DCTL_CSFTRST) {
+		if (!controller_start()) {
 			goto out;
 		}
-		wr(usb + DCFG, rd(usb + DCFG) & ~(7u | 0x7fu << 3));    /* high speed, address 0 */
-		wr(usb + GEVNTADRLO, (uint32_t)dma_phys);
-		wr(usb + GEVNTADRHI, (uint32_t)(dma_phys >> 32));
-		wr(usb + GEVNTSIZ, EVENT_BUFFER_SIZE);                  /* (bit 31 clear: the event interrupt not masked) */
-		wr(usb + GEVNTCOUNT, rd(usb + GEVNTCOUNT) & 0xffff);
-		event_at = 0;
-		status = ep_cmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0);
-		printf("usb: start of configuration: status %#x\n", status);
-		/* endpoint 0 both ways: control, 64-byte packets, IN on FIFO 0; transfer complete and not ready events */
-		for (uint32_t n = 0; n < 2 && status == 0; n++) {
-			status = ep_cmd(n, DEPCMD_SETEPCONFIG, 64u << 3, 1u << 8 | 1u << 10 | n << 25, 0);
-			if (status == 0) {
-				status = ep_cmd(n, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0);
-			}
-			printf("usb: endpoint 0 %s configured: status %#x\n", n ? "IN" : "OUT", status);
-		}
-		ep0_state = EP0_SETUP;
-		if (status != 0 || (status = ep0_setup_start()) != 0) {
-			printf("usb: FAILED at step 8: endpoint 0 (%#x)\n", status);
-			goto out;
-		}
-		printf("usb: a transfer waits for the first SETUP packet (its resource %u)\n", rd(usb + DEPCMD(0)) >> 16 & 0x7f);
-		wr(usb + DALEPENA, 3);
-		wr(usb + DEVTEN, 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x200u | 0x800u);
-		/*
-		 * dwc3-msm.c, dwc3_override_vbus_status: the controller connects (its pull-up on D+) only with a
-		 * valid session, and here nothing tells it of the cable's VBUS but this: the wrapper's override.
-		 * The first run without it had Run/Stop on and not one event in 60 s.
-		 */
-		wr(usb + HS_PHY_CTRL, rd(usb + HS_PHY_CTRL) | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
-		printf("usb: VBUS valid told to the controller (HS_PHY_CTRL %#x)\n", rd(usb + HS_PHY_CTRL));
-		printf("usb: next: Run/Stop (DCTL %#x, DSTS %#x): the pull-up on D+, the host should see a device now\n",
-		    rd(usb + DCTL), rd(usb + DSTS));
-		wr(usb + DCTL, rd(usb + DCTL) | DCTL_RUN_STOP);
-		for (i = 0; i < 500 && (rd(usb + DSTS) & DSTS_DEVCTRLHLT); i++) {
-			delay_for_interval(100, NSEC_PER_USEC);
-		}
-		printf("usb: Run/Stop: DCTL %#x, DSTS %#x (%s)\n", rd(usb + DCTL), rd(usb + DSTS),
-		    (rd(usb + DSTS) & DSTS_DEVCTRLHLT) ? "the controller is still halted" : "RUNNING, ON THE CABLE");
 		PE_parse_boot_argn("usb_watch", &watch, sizeof(watch));
 		/* (step 9: for good, every millisecond, and a line about the traffic once a minute while there is any) */
-		for (uint32_t ms = 0, last_dsts = ~0u, changes = 0, tick = ncm ? 1 : 5; ncm || ms < 1000 * watch; ms += tick) {
+		/*
+		 * willow: every millisecond is for a cable with a computer at its other end. With the link at rest (no
+		 * frames: no cable, or a charger) for three seconds it is every 20 ms instead: 1000 wakes of the
+		 * processor a second were the most expensive part of a phone lying in a pocket. A computer's reset of
+		 * the port takes 50 ms, so it is still seen in time, and the first event brings the quick pace back.
+		 */
+		for (uint32_t ms = 0, last_dsts = ~0u, changes = 0, tick = ncm ? 1 : 5, rest = 0, minute = 0, seen = said;
+		    ncm || ms < 1000 * watch; ms += tick) {
 			/* DSTS: link state (21:18), the speed connected at (2:0); the frame number (16:3) left out */
 			uint32_t dsts = rd(usb + DSTS);
 			static uint64_t blocks_said;
@@ -1369,12 +1559,22 @@ usb_thread(void *parameter, __unused wait_result_t result)
 				while (ncm_send()) {
 					said = events_take(said);
 				}
-				if (ms % 60000 == 0 && ncm_count.blocks_in + ncm_count.blocks_out != blocks_said) {
+				if (ms - minute >= 60000 && ncm_count.blocks_in + ncm_count.blocks_out != blocks_said) {
+					minute = ms;
 					blocks_said = ncm_count.blocks_in + ncm_count.blocks_out;
 					printf("usb: network: %llu blocks in (%llu frames, %llu bad), %llu out (%llu frames, %llu dropped)\n",
 					    ncm_count.blocks_in, ncm_count.frames_in, ncm_count.bad_in, ncm_count.blocks_out,
 					    ncm_count.frames_out, ncm_count.dropped_out);
 				}
+			}
+			if (ncm && controller_watch(dsts)) {
+				delay_for_interval(200, NSEC_PER_MSEC);
+				continue;
+			}
+			if (ncm) {
+				rest = said != seen || (dsts >> 18 & 0xf) == 0 ? 0 : rest + tick;       /* (link state 0: frames run) */
+				seen = said;
+				tick = rest > 3000 ? 20 : 1;
 			}
 			delay_for_interval(tick, NSEC_PER_MSEC);
 		}
@@ -1405,6 +1605,7 @@ redwood_usb_init(void)
 	 */
 	if (steps >= 9) {
 		ncm_queue = kalloc_data(NCM_TX_QUEUE * sizeof(*ncm_queue), Z_WAITOK | Z_ZERO);
+		ncm_link.unit = willow_wlan_wanted() ? 1 : 0;   /* (en0 is the radio's if it comes up: iOS's Wi-Fi side wants that) */
 		ncm_attached = ncm_queue != NULL && redwood_net_attach(&ncm_link);
 	}
 	if (kernel_thread_start(usb_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {

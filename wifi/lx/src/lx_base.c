@@ -690,6 +690,22 @@ linux_cancel_work_sync(struct work_struct *work)
 	return (waited);
 }
 
+/* Waiting, or being done right now. */
+bool
+linux_work_busy(struct work_struct *work)
+{
+	bool busy = false;
+
+	if (work->work_queue == NULL) {
+		return (false);
+	}
+	lx_os_lock();
+	busy = atomic_read(&work->state) != WORK_IDLE ||
+	    __containerof(work->work_queue, struct lx_workqueue, shown)->running == work;
+	lx_os_unlock();
+	return (busy);
+}
+
 bool
 linux_cancel_delayed_work_sync(struct delayed_work *dwork)
 {
@@ -755,15 +771,25 @@ iounmap(void *address)
  * or the other way round. The first part of it is handed out for good, a stretch at a time
  * (rings); the rest is slots of one size, taken and given back (buffers).
  */
+#ifdef LX_ATH10K
+#define POOL_SIZE	(26u << 20)		/* (its receive ring holds 2047 buffers, the rest of the slots are for the others) */
+#define POOL_RINGS	(6u << 20)
+#else
 #define POOL_SIZE	(44u << 20)
 #define POOL_RINGS	(12u << 20)		/* (the data path's rings and link descriptors come to about 6 MB) */
+#endif
 #define POOL_SLOT	4096u
 #define POOL_SLOTS	((POOL_SIZE - POOL_RINGS) / POOL_SLOT)
+
+#define POOL_RETURNED	256			/* rings given back that can be remembered */
 
 static struct {
 	uint8_t *memory;
 	unsigned long long address;		/* the radio's, of the first byte */
 	uint32_t rings_used;
+	struct {
+		uint32_t at, size;		/* (size 0: an unused entry) */
+	} returned[POOL_RETURNED];		/* rings given back: for the next one of just that size */
 	uint32_t free_slots[POOL_SLOTS], free_count;
 } pool;
 
@@ -798,13 +824,22 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 
 	size = roundup2(size, 64);
 	lx_os_lock();
-	at = pool.rings_used;
-	if (pool.memory == NULL || at + size > POOL_RINGS) {
-		lx_os_unlock();
-		printf("lx: no room for %zu more bytes of rings\n", size);
-		return (NULL);
+	at = ~0u;
+	for (unsigned i = 0; i < POOL_RETURNED && at == ~0u; i++) {
+		if (pool.returned[i].size == size) {
+			at = pool.returned[i].at;
+			pool.returned[i].size = 0;
+		}
 	}
-	pool.rings_used += size;
+	if (at == ~0u) {
+		at = pool.rings_used;
+		if (pool.memory == NULL || at + size > POOL_RINGS) {
+			lx_os_unlock();
+			printf("lx: no room for %zu more bytes of rings\n", size);
+			return (NULL);
+		}
+		pool.rings_used += size;
+	}
 	lx_os_unlock();
 	bzero(pool.memory + at, size);
 	*dma_handle = pool.address + at;
@@ -814,7 +849,19 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 void
 kmem_free(void *address, vm_size_t size)
 {
-	/* (dma_free_coherent() ends here: rings are not given back) */
+	/* dma_free_coherent() ends here: a driver that is started again asks for the same sizes again */
+	if (!in_pool(address, size) || (uint8_t *)address >= pool.memory + POOL_RINGS) {
+		return;
+	}
+	lx_os_lock();
+	for (unsigned i = 0; i < POOL_RETURNED; i++) {
+		if (pool.returned[i].size == 0) {
+			pool.returned[i].at = (uint32_t)((uint8_t *)address - pool.memory);
+			pool.returned[i].size = (uint32_t)roundup2(size, 64);
+			break;
+		}
+	}
+	lx_os_unlock();
 }
 
 /*
@@ -917,6 +964,22 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 		lx_os_unlock();
 	}
 	lkpi_kfree(skb->m);
+}
+
+/* A buffer like this one, with the same contents at the same place in it. */
+struct sk_buff *
+linuxkpi_skb_copy(const struct sk_buff *skb, gfp_t gfp)
+{
+	struct sk_buff *copy = linuxkpi_dev_alloc_skb((size_t)(skb->end - skb->head), gfp);
+	size_t front = (size_t)(skb->data - skb->head);
+
+	if (copy == NULL) {
+		return (NULL);
+	}
+	skb_reserve(copy, front > NET_SKB_PAD ? front - NET_SKB_PAD : 0);
+	memcpy(skb_put(copy, skb->len), skb->data, skb->len);
+	memcpy(copy->cb, skb->cb, sizeof(copy->cb));
+	return (copy);
 }
 
 /* ---- firmware files ---------------------------------------------------------------------------- */
@@ -1181,6 +1244,69 @@ idr_get_next(struct idr *idr, int *id)
 	}
 	lx_os_unlock();
 	return (thing);
+}
+
+/* Memory that goes with its device: the one there is stays. */
+void *
+lkpi_devres_alloc(void (*release)(struct device *, void *), size_t size, gfp_t gfp)
+{
+	return (lkpi_kmalloc(size, gfp));
+}
+
+void
+lkpi_devres_add(struct device *dev, void *memory)
+{
+}
+
+void
+lkpi_devm_kmalloc_release(struct device *dev, void *memory)
+{
+}
+
+/* An interface nobody sees, which the driver hangs its NAPI poll on. */
+struct net_device *
+linuxkpi_alloc_netdev(size_t private, const char *name, uint32_t flags, void (*setup)(struct net_device *))
+{
+	return (lkpi_kmalloc(sizeof(struct net_device) + private, GFP_KERNEL));
+}
+
+void
+linuxkpi_free_netdev(struct net_device *dev)
+{
+	lkpi_kfree(dev);
+}
+
+/* Microseconds, without sleeping. */
+void
+DELAY(int us)
+{
+	unsigned long long until = lx_os_nanoseconds() + (unsigned long long)us * 1000;
+
+	while (lx_os_nanoseconds() < until) {
+		__asm __volatile("yield");
+	}
+}
+
+void
+nanouptime(struct timespec *now)
+{
+	unsigned long long ns = lx_os_nanoseconds();
+
+	now->tv_sec = (time_t)(ns / 1000000000ull);
+	now->tv_nsec = (long)(ns % 1000000000ull);
+}
+
+int
+device_printf(device_t dev, const char *format, ...)
+{
+	char line[320];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	lx_tell("lx: the driver: %s", line);
+	return (0);
 }
 
 void

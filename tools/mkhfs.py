@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Make an empty journaled HFSX volume (case-sensitive HFS+) for iOS's /private/var, without newfs_hfs.
 
-usage: mkhfs.py --size BYTES -o PREFIX [--name Data] [--journal MB] [--image FILE]
+usage: mkhfs.py --size BYTES -o PREFIX [--name Data] [--journal MB] [--catalog MB] [--image FILE]
+                [--at BYTE --device-size BYTES]     the volume is a piece of a bigger partition
 
 The kernel's HFS (bsd/hfs, hfs-627) mounts the data store on /private/var with boot-arg var_disk=1
 (userland src/init.c, mount_var_disk). It refuses a dirty volume without a journal ("cannot mount
@@ -35,6 +36,8 @@ kHFSXVersion = 5
 kHFSJMountVersion = 0x4846534A    # 'HFSJ'
 kHFSVolumeUnmountedMask = 1 << 8
 kHFSVolumeJournaledMask = 1 << 13
+kHFSUnusedNodeFixMask = 1 << 31         # the B-trees' unused nodes are zeros, as they are here: without it the kernel's first
+                                        # mount writes every one of them, a block at a time (QEMU, 16.12: three minutes)
 kHFSRootParentID = 1
 kHFSRootFolderID = 2
 kHFSFirstUserCatalogNodeID = 16
@@ -96,7 +99,7 @@ def catalog_key(parent, name):
     return struct.pack('>H', len(body)) + body
 
 
-def build(size, name, journal_bytes, now):
+def build(size, name, journal_bytes, now, catalog_bytes=8 << 20):
     # The volume is the partition's whole allocation blocks; a partial block at its end is left out
     # of it (willow's userdata is 3584 bytes past a multiple of 4096). The alternate volume header
     # goes both where the filesystem ends (totalBlocks * 4096 - 1024) and where the partition ends
@@ -107,7 +110,7 @@ def build(size, name, journal_bytes, now):
     bitmap_bytes = (total + 7) // 8
     bitmap_blocks = (bitmap_bytes + BS - 1) // BS
     ext_blocks = 256                      # 1 MB extents B-tree: 256 nodes
-    cat_blocks = 2048                     # 8 MB catalog B-tree: 2048 nodes (it grows when it must)
+    cat_blocks = catalog_bytes // BS      # 8 MB catalog B-tree: 2048 nodes (it grows when it must)
     jnl_blocks = journal_bytes // BS
 
     # layout, in allocation blocks
@@ -162,7 +165,7 @@ def build(size, name, journal_bytes, now):
     # volume header
     vuuid = uuid.uuid4().bytes[:8]
     vh = struct.pack('>HHIII4I', kHFSXSigWord, kHFSXVersion,
-                     kHFSVolumeUnmountedMask | kHFSVolumeJournaledMask, kHFSJMountVersion, b_jib,
+                     kHFSVolumeUnmountedMask | kHFSVolumeJournaledMask | kHFSUnusedNodeFixMask, kHFSJMountVersion, b_jib,
                      hfs_now, hfs_now, 0, hfs_now)
     vh += struct.pack('>10I', 0, 0, BS, total, total - used, head_blocks, 65536, 65536,
                       kHFSFirstUserCatalogNodeID, 0)
@@ -189,10 +192,16 @@ def main():
     ap.add_argument('-o', '--output', required=True, help='prefix of the output files')
     ap.add_argument('--name', default='Data')
     ap.add_argument('--journal', type=int, default=16, help='journal size in MB')
+    ap.add_argument('--catalog', type=int, default=8, help='catalog B-tree size in MB')
+    ap.add_argument('--at', type=int, default=0, help='where in the device the volume begins')
+    ap.add_argument('--device-size', type=int, default=None, help='the whole device, when the volume is a piece of it')
     ap.add_argument('--image', help='also write the whole volume as one sparse file')
     ap.add_argument('--time', type=int, default=None, help='timestamps (seconds since 1970)')
     a = ap.parse_args()
-    head, tail, info = build(a.size, a.name, a.journal << 20, a.time if a.time is not None else time.time())
+    if a.at % BS or (a.at and (a.device_size is None or a.size % BS or a.at + a.size > a.device_size)):
+        raise SystemExit('a piece of a device: whole blocks of it, inside it, and --device-size')
+    head, tail, info = build(a.size, a.name, a.journal << 20, a.time if a.time is not None else time.time(),
+                             a.catalog << 20)
     with open(a.output + '.head', 'wb') as f:
         f.write(head)
     with open(a.output + '.tail', 'wb') as f:
@@ -206,13 +215,21 @@ def main():
         f.write('#!/system/bin/sh\n# written by tools/mkhfs.py: an empty journaled HFSX volume "%s"\n' % a.name)
         f.write('set -e\nDEV="$1"\n[ -b "$DEV" ] || { echo "no block device: $DEV"; exit 1; }\n')
         f.write('[ "$(blockdev --getsize64 "$DEV")" = %d ] || { echo "size of $DEV is not %d"; exit 1; }\n'
-                % (a.size, a.size))
+                % (a.device_size or a.size, a.device_size or a.size))
         f.write('cd "$(dirname "$0")"\n')
-        f.write('dd if=%s.head of="$DEV" bs=4096 count=%d conv=notrunc\n' % (os.path.basename(a.output), hb))
-        f.write('dd if=%s.tail of="$DEV" bs=4096 seek=%d count=1 conv=notrunc\n' % (os.path.basename(a.output), last))
+        base = a.at // BS
+        f.write('dd if=%s.head of="$DEV" bs=4096 seek=%d count=%d conv=notrunc\n' % (os.path.basename(a.output), base, hb))
+        f.write('dd if=%s.tail of="$DEV" bs=4096 seek=%d count=1 conv=notrunc\n' % (os.path.basename(a.output), base + last))
         if partial:
             f.write('dd if=%s.avh of="$DEV" bs=512 seek=%d count=1 conv=notrunc\n'
                     % (os.path.basename(a.output), (a.size - 1024) // 512))
+        if not partial:
+            # read back: what the device holds is what was made here
+            f.write('sync\necho 3 > /proc/sys/vm/drop_caches 2>/dev/null || true\n')
+            for part, at, n in (('head', base, hb), ('tail', base + last, 1)):
+                f.write('[ "$(dd if="$DEV" bs=4096 skip=%d count=%d 2>/dev/null | sha256sum | cut -d" " -f1)" = '
+                        '"$(sha256sum < %s.%s | cut -d" " -f1)" ] || { echo "mkhfs: %s.%s READS BACK DIFFERENT"; exit 1; }\n'
+                        % (at, n, os.path.basename(a.output), part, os.path.basename(a.output), part))
         f.write('sync\necho "mkhfs: written"\n')
     if a.image:
         with open(a.image, 'wb') as f:

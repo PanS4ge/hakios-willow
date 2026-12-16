@@ -906,19 +906,146 @@ struct hfs_args {
 
 /*
  * Boot-arg var_disk=1: /private/var on the flash, the HFS+ volume of the data store (the kernel's
- * bsd/hfs, built in; the partition that takes writes with ufs_write=data: willow's userdata,
- * scripts/hfs-extents.py put the volume there). 1 if it is mounted.
+ * bsd/hfs, built in). 1 if it is mounted.
+ *
+ * willow: two volumes inside userdata (bsd/dev/redwood_ufs.c, ufs_volumes; tools/willow-disk.sh makes them), one for
+ * /private/var and one for the package manager's prefix, /private/preboot/jb-rw. Both or none: the copy in
+ * var_store's archive holds the two together. New, they are empty, and the first boot unpacks that archive into
+ * them (restore_var); VAR_FILLED says that this is done, and from then on they simply are what the last
+ * boot left. Anything wrong with them, and this boot has its data in memory, out of the archive, as before.
+ *
+ * Elsewhere: the partition that takes writes with ufs_write=data (scripts/hfs-extents.py put the volume there).
  */
+#define VAR_FILLED      "/private/var/.willow-filled"
+#define VAR_DEVICE      "/dev/ufs_willow_data"
+#define JB_DEVICE       "/dev/ufs_willow_jb"
+#define JB_RW           "/private/preboot/jb-rw"
+
+static int var_on_disk;         /* the data volume is on the flash */
+static int var_filled;          /* ... and is what the last boot left, not a new one */
+static int jb_on_disk;          /* so is the prefix */
+static int var_disk_refused;    /* it was tried in this boot and did not do */
+
+static int
+mount_hfs(const char *device, const char *where)
+{
+	struct hfs_args args = {
+		.fspec = (char *)device, .uid = 0xffffffffu, .gid = 0xffffffffu, .mask = 0xffff,
+		.encoding = 0, .timezone = { -1, 0 }, .flags = 0,
+	};
+
+	if (mount("hfs", where, 0, &args) != 0) {
+		printf("  hfs %s on %s: %s\n", device, where, strerror(errno));
+		return 0;
+	}
+	printf("  %s is the HFS+ volume %s on the flash (var_disk=1)\n", where, device);
+	return 1;
+}
+
+static int
+mount_willow_disk(void)
+{
+	struct stat st;
+
+	if (!mount_hfs(VAR_DEVICE, "/private/var")) {
+		return 0;
+	}
+	if (stat(JB_RW, &st) == 0) {
+		if (!mount_hfs(JB_DEVICE, JB_RW)) {
+			unmount("/private/var", MNT_FORCE);
+			return 0;
+		}
+		jb_on_disk = 1;
+	}
+	var_filled = stat(VAR_FILLED, &st) == 0;
+	return 1;
+}
+
+/*
+ * Everything in a directory, and not the directory: what only the last boot could mean (runtime sockets, its
+ * temporary files) and a volume in memory never kept. Nothing below a link or on another volume.
+ */
+static void
+empty_tree(const char *path, int32_t device)
+{
+	char buf[2048], child[1024];
+	int removed = 1;
+
+	/* (removing while reading may pass over a name: until a pass finds nothing to remove) */
+	while (removed) {
+		off_t position = 0;
+		ssize_t n;
+		int fd = open(path, O_RDONLY | O_DIRECTORY, 0);
+
+		removed = 0;
+		if (fd < 0) {
+			return;
+		}
+		while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+			for (ssize_t at = 0; at < n; at += ((struct dirent *)(buf + at))->d_reclen) {
+				const char *name = ((struct dirent *)(buf + at))->d_name;
+				struct stat st;
+
+				if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+				    strlen(path) + strlen(name) + 2 > sizeof(child)) {
+					continue;
+				}
+				strcpy(child, path);
+				strcpy(child + strlen(child), "/");
+				strcpy(child + strlen(child), name);
+				if (lstat(child, &st) != 0 || st.st_dev != device) {
+					continue;
+				}
+				if ((st.st_mode & S_IFMT) == S_IFDIR) {
+					empty_tree(child, device);
+					removed += rmdir(child) == 0;
+				} else {
+					removed += unlink(child) == 0;
+				}
+			}
+		}
+		close(fd);
+	}
+}
+
+/* The same directories as var_store.c's SKIP */
+static void
+forget_last_boot(void)
+{
+	static const char *const of_one_boot[] = { "tmp", "run", "vm", "log", "logs", "db/diagnostics", "db/uuidtext" };
+	struct stat var, st;
+	char name[64];
+
+	if (stat("/private/var", &var) != 0) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(of_one_boot) / sizeof(of_one_boot[0]); i++) {
+		strcpy(name, "/private/var/");
+		strcpy(name + strlen(name), of_one_boot[i]);
+		if (lstat(name, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR && st.st_dev == var.st_dev) {
+			empty_tree(name, var.st_dev);
+		}
+	}
+}
+
 static int
 mount_var_disk(void)
 {
+	struct stat willow;
 	const char *wanted = boot_arg("var_disk");
 	struct hfs_args args = {
 		.fspec = "/dev/ufs_userdata", .uid = 0xffffffffu, .gid = 0xffffffffu, .mask = 0xffff,
 		.encoding = 0, .timezone = { -1, 0 }, .flags = 0,
 	};
 
-	if (wanted == NULL || strcmp(wanted, "1") != 0) {
+	if (wanted == NULL || strcmp(wanted, "1") != 0 || var_disk_refused) {
+		return 0;
+	}
+	if (stat(VAR_DEVICE, &willow) == 0) {
+		if (mount_willow_disk()) {
+			return 1;
+		}
+		printf("  no data volume on the flash to use: a memory filesystem instead\n");
 		return 0;
 	}
 	if (mount("hfs", "/private/var", 0, &args) != 0) {
@@ -941,7 +1068,17 @@ mount_writable(void)
 	int on_disk;
 
 	printf("\n-- writable filesystem --\n");
-	on_disk = mount_var_disk();
+	on_disk = var_on_disk = mount_var_disk();
+	if (var_filled) {
+		forget_last_boot();
+	} else if (on_disk && stat(VAR_DEVICE, &st) == 0 &&
+	    stat("/private/var", &st) == 0) {
+		/* a new volume, or one whose filling was cut short: what is in it is nobody's, from the start again */
+		empty_tree("/private/var", st.st_dev);
+		if (jb_on_disk && stat(JB_RW, &st) == 0) {
+			empty_tree(JB_RW, st.st_dev);
+		}
+	}
 	ok = on_disk || mount("ramfs", "/private/var", 0, NULL) == 0;
 	if (!ok) {
 		printf("  mount: %s\n", strerror(errno));
@@ -962,8 +1099,13 @@ mount_writable(void)
 			int mode = (int)parse_number(f[1], 8);
 
 			/* (a volume on the flash has them from the boot before: there is nothing to make) */
-			ok = (mkdir(f[4], mode) == 0 || (on_disk && errno == 17 /* EEXIST */)) && chmod(f[4], mode) == 0 &&
-			    chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10)) == 0;
+			ok = mkdir(f[4], mode) == 0;
+			if (!ok && var_filled && errno == 17 /* EEXIST */) {
+				ok = 1;                 /* as iOS left it, mode and owner and all */
+			} else {
+				ok = (ok || (on_disk && errno == 17)) && chmod(f[4], mode) == 0 &&
+				    chown(f[4], (int)parse_number(f[2], 10), (int)parse_number(f[3], 10)) == 0;
+			}
 			if (!ok) {
 				printf("  %s: %s\n", f[4], strerror(errno));
 			}
@@ -972,7 +1114,9 @@ mount_writable(void)
 			symlink(f[1], f[2]);            /* (EEXIST on a volume from the boot before: kept) */
 		} else if (count == 6 && f[0][0] == 'f') {
 			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image */
-			if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
+			if (var_filled && lstat(f[4], &st) == 0) {
+				/* iOS has had it since: as with the archive, what it made of it stands */
+			} else if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
 			    (int)parse_number(f[3], 10))) {
 				printf("  %s: %s\n", f[4], strerror(errno));
 			}
@@ -1014,8 +1158,14 @@ mount_writable(void)
 		 * application from there, and from /private/var not at all -- everything a package put in
 		 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
 		 */
+		if (jb_on_disk && var_filled) {
+			/* the prefix too is what the last boot left */
+			check(stat(JB_RW "/procursus/usr", &st) == 0 && stat("/private/var/jb/usr", &st) == 0,
+			    "the package manager's prefix, on the flash");
+			return;
+		}
 		if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
-			if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
+			if ((jb_on_disk || mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0) &&
 			    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
 				to = "/private/preboot/jb-rw/procursus";
 			} else {
@@ -1087,20 +1237,15 @@ mount_writable(void)
  * out leaves what the skeleton made, and the boot goes on either way -- so a bad store cannot
  * keep the phone from starting.
  */
-static void
-restore_var(void)
+static int
+run_var_store(const char *what)
 {
-	const char *wanted = boot_arg("var_store");
 	char *argv[3];
 	int status = 0;
 	pid_t pid;
 
-	if (wanted == NULL || strcmp(wanted, "1") != 0) {
-		return;
-	}
-	printf("\n-- the data volume of the last boot --\n");
 	argv[0] = (char *)in_image("/bin/var_store");
-	argv[1] = (char *)"load";
+	argv[1] = (char *)what;
 	argv[2] = NULL;
 	pid = fork();
 	if (pid == 0) {
@@ -1110,7 +1255,53 @@ restore_var(void)
 	}
 	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid || !WIFEXITED(status)) {
 		printf("  var_store did not run\n");
+		return 0;
 	}
+	return WEXITSTATUS(status) == 0;
+}
+
+static void
+restore_var(void)
+{
+	const char *wanted = boot_arg("var_store");
+	int fd;
+
+	if (wanted == NULL || strcmp(wanted, "1") != 0) {
+		return;
+	}
+	printf("\n-- the data volume of the last boot --\n");
+	if (!var_on_disk) {
+		run_var_store("load");
+		return;
+	}
+	if (var_filled) {
+		printf("  it is the volume on the flash: there is nothing to unpack\n");
+		return;
+	}
+	/* a new volume: the archive into it, once. VAR_FILLED only when all of it is there and on the flash */
+	printf("  a new volume on the flash: the last archive goes into it, which takes a minute or two\n");
+	if (run_var_store("fill")) {
+		sync();
+		fd = open(VAR_FILLED, O_WRONLY | O_CREAT, 0644);
+		if (fd >= 0) {
+			fsync(fd);
+			close(fd);
+			sync();
+		}
+		check(fd >= 0, "iOS's data moved onto the flash");
+		return;
+	}
+	check(0, "iOS's data moved onto the flash: NOT DONE, this boot has it in memory as before");
+	if (jb_on_disk) {
+		unmount(JB_RW, MNT_FORCE);
+		jb_on_disk = 0;
+	}
+	if (unmount("/private/var", MNT_FORCE) != 0) {
+		printf("  /private/var does not come off: %s\n", strerror(errno));
+	}
+	var_disk_refused = 1;
+	mount_writable();
+	run_var_store("load");
 }
 
 static int
@@ -1553,6 +1744,8 @@ main(int argc, char **argv, char **envp)
 	}
 
 	show_system();
+	/* before the volumes: filling them holds more than 1024 files, and a full table is a panic (2026-12-16) */
+	configure_vnodes();
 	mount_writable();
 	restore_var();
 	test_files();
@@ -1567,7 +1760,6 @@ main(int argc, char **argv, char **envp)
 	/* daemons that do not run as root get the console as their standard error too */
 	chmod("/dev/console", 0666);
 	configure_inject();
-	configure_vnodes();
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);

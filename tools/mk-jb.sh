@@ -101,6 +101,18 @@ ln -s /var/jb/usr/lib/TweakInject "$OUT/root/var/jb/Library/MobileSubstrate/Dyna
 } >> "$OUT/root/var/jb/Library/dpkg/status"
 fi
 
+# SideStore, when its .ipa is given (SIDESTORE=...; SideStore.io). Two things are done to it: its signature is made anew
+# without get-task-allow, and each bundle gets a provisioning profile -- a plain list of its own identifiers, signed by
+# nobody (tools/sidestore.py) -- because SideStore takes a copy of itself without one for damaged and ends with
+# "invalidApp" before its first screen.
+if [ -n "${SIDESTORE-}" ]; then
+	SSTMP=$(mktemp -d)
+	python3 "$ROOT/tools/sidestore.py" "$SIDESTORE" "$SSTMP" "${LDID:-ldid}"
+	rm -rf "$OUT/root/var/jb/Applications/SideStore.app"
+	cp -a "$SSTMP/Payload/SideStore.app" "$OUT/root/var/jb/Applications/"
+	rm -rf "$SSTMP"
+fi
+
 # Newer versions of what the bootstrap carries, and anything else worth having before the first boot:
 # the bootstrap is a snapshot, and some of it is older than the repository (debianutils, launchctl).
 # apt on the phone would upgrade them, but only over the network and only after a boot, while what is
@@ -200,6 +212,29 @@ cat > "$OUT/root/var/jb/prep.sh" <<'PREP'
 #!/var/jb/bin/sh
 # Run once per boot, after the prefix has been grafted onto /var/jb (rc.jobs.sileo does it).
 /var/jb/usr/libexec/firmware
+# Applications this image has and the volume does not -- the prefix lives on the flash and is filled once, and the
+# image may be newer: each is put in once, as links into the image, the way init grafts the rest. What has been
+# deleted on the phone since stays deleted.
+given=/var/jb/var/lib/willow
+/var/jb/bin/mkdir -p $given
+for app in /private/preboot/jb/Applications/*.app; do
+	name=${app##*/}
+	[ -d "$app" ] && [ ! -e "$given/$name" ] || continue
+	[ -e "/var/jb/Applications/$name" ] || /var/jb/bin/cp -rs "$app" "/var/jb/Applications/$name"
+	: > "$given/$name"
+done
+# The store: SideStore stands where the App Store does, which without an Apple server behind it is of no use here.
+# Once, and the App Store is taken out of LaunchServices (its files are Apple's, on the read-only volume).
+store() {
+	[ -e "$given/store" ] && return
+	for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+		/redwood/bin/willowd store
+		[ $? -eq 2 ] || break                           # (2: no layout yet, on a phone's first start)
+		sleep 10
+	done
+	/var/jb/usr/bin/uicache -u /Applications/AppStore.app
+	: > "$given/store"
+}
 # The prefix's applications: in the system image they are in /Applications already (userland/build.sh),
 # where LaunchServices finds them by itself; with the iOS volume on the flash as the root they are not,
 # and are registered from the prefix as a rootless jailbreak does it (uikittools' uicache) -- by where the
@@ -220,7 +255,9 @@ for app in /var/jb/Applications/*.app; do
 			for path in "$app" ${real:+"$real"}; do
 				case "$(/var/jb/usr/bin/uicache -p "$path" 2>&1)" in
 				*Error*) ;;
-				*) echo "prep.sh: ${app##*/} registered from $path (try $try)"; exit 0 ;;
+				*) echo "prep.sh: ${app##*/} registered from $path (try $try)"
+					[ "${app##*/}" = SideStore.app ] && store
+					exit 0 ;;
 				esac
 			done
 			sleep 5

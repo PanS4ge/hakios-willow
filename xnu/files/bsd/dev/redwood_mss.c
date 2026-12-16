@@ -29,19 +29,20 @@
  *   5  writes  the image's segments into that memory, from the FAT partition, zeroes behind each
  *              file up to the segment's length; and reads a sample of it back
  *   6  writes  our items into the partition of the modem and us, under the SoC's lock for that
- *              (TCSR mutex 3, 0x343000): SMP2P to the modem (435), with the entry "master-kernel"
+ *              (TCSR mutex 3, 0x343000): SMP2P to the modem (428), with the entry "master-kernel"
  *              at 0; GLINK's descriptor (478, both our marks at 0) and our GLINK queue (479, 16 KB)
  *              -- the boot chain makes none of them on this phone, Linux makes them before the start
  *              -- and rings the modem's SMP2P doorbell
  *   7  asks    TrustZone to authenticate the image and let the modem out of reset, and watches the
- *              shared memory (mss_wait=S seconds, 10) for the modem's item (428) and its entry
+ *              shared memory (mss_wait=S seconds, 10) for the modem's item (435) and its entry
  *              "slave-kernel": bit 1 "ready", bit 2 "it has asked for its own power", bit 0 "fatal"
  *   11 tells   the modem of services of ours (the service locator, RMTFS, TFTP: step_serve()), answers
  *              the locator and writes down what the other two are asked (mss_serve=S seconds, 60)
+ *   12 talks   with the Wi-Fi firmware's service until the firmware says it is ready (willow_wlan.c)
  * The modem is not stopped afterwards: a run ends with the phone restarted, which stops it.
  *
  * Addresses (dt of the phone's Android, ~/willow/live.dts): SMEM 0x46000000, 2 MB; the modem's
- * SMP2P items 435 (ours to it) and 428 (its to us); GLINK's 478-480; the doorbells: the APCS IPC
+ * SMP2P items 428 (ours to it) and 435 (its to us); GLINK's 478-480; the doorbells: the APCS IPC
  * register of qcom,trinket-apcs-hmss-global at 0x0f111000, bit 12 GLINK, bit 14 SMP2P; the modem's
  * interrupts to us: SPI 68 GLINK, SPI 70 SMP2P.
  */
@@ -134,8 +135,15 @@ announce(const char *what)
 #define SMEM_VERSION_PARTITIONS 12
 #define SMEM_CANARY             0xa5a5
 
-#define ITEM_SMP2P_OURS         435             /* dt: qcom,smp2p-modem, qcom,smem = <0x1b3 0x1ac> */
-#define ITEM_SMP2P_THEIRS       428
+/*
+ * dt: qcom,smp2p-modem, qcom,smem = <0x1b3 0x1ac>: the INCOMING item first, then ours. Ours to a
+ * processor is 427 plus its number (modem 1: 428; the dt's ADSP 2: 429, CDSP 5: 432), the modem's to us
+ * 435 plus our 0. (Until 2026-12-16 the two were the wrong way round here: we took the modem's own
+ * item and left ours out, so the modem never said a word over SMP2P -- no "slave-kernel", and no
+ * "wlan" of its Wi-Fi domain.)
+ */
+#define ITEM_SMP2P_OURS         428
+#define ITEM_SMP2P_THEIRS       435
 #define ITEM_CRASH_REASON       421             /* SMEM_SSR_REASON_MSS0: the modem's last words */
 #define ITEM_GLINK_DESCRIPTOR   478
 #define ITEM_GLINK_OUR_QUEUE    479
@@ -278,6 +286,15 @@ smem_item(uint32_t item, uint32_t *size)
 		}
 	}
 	return 0;
+}
+
+/* The chip's serial number (adb's, too), from the boot loader's description of the chip; 0: not there. */
+uint32_t
+willow_serial_number(void)
+{
+	uint32_t size = 0, serial = 0, at = smem_item(137, &size);      /* SMEM_HW_SW_BUILD_ID: struct socinfo */
+
+	return at != 0 && size >= 100 && smem_peek(at + 96, &serial, sizeof(serial)) ? serial : 0;
 }
 
 struct smp2p {
@@ -872,6 +889,9 @@ step_image(void)
 #define SMP2P_AT_VERSION        4
 #define SMP2P_AT_PROCESSORS     8
 #define SMP2P_AT_COUNTS         12
+#define SMP2P_AT_FLAGS          16
+#define SMP2P_RESTART_DONE      (1u << 0)       /* flags: toggled by the side that has restarted */
+#define SMP2P_RESTART_ACK       (1u << 1)       /* ... and made equal to it by the other */
 #define SMP2P_AT_NAME(i)        (20 + 20 * (i))
 #define SMP2P_AT_VALUE(i)       (36 + 20 * (i))
 #define GLINK_QUEUE_SIZE        16384
@@ -959,7 +979,7 @@ step_items(void)
 	bool made = true;
 	uint32_t name[4] = { 0 };
 
-	announce("make our items in the partition of the modem and us (SMP2P 435, GLINK 478 and 479), under the SoC's lock "
+	announce("make our items in the partition of the modem and us (SMP2P 428, GLINK 478 and 479), under the SoC's lock "
 	    "(0x343000: the first access to it), fill the SMP2P one in, and ring the modem's SMP2P doorbell");
 	partition = smem_partition(SMEM_US, SMEM_MODEM, &cacheline, &size);
 	if (partition == 0) {
@@ -1035,6 +1055,22 @@ show_smp2p(const char *prefix, const struct smp2p *words)
 	    words->version & 0xff, words->version >> 8, words->local, words->remote, words->flags, words->valid, words->total, line);
 }
 
+/* SMP2P's restart handshake, as Linux does it: our "acknowledged" follows the modem's "done". */
+static void
+smp2p_acknowledge(const struct smp2p *words)
+{
+	uint32_t want = (words->flags & SMP2P_RESTART_DONE) ? SMP2P_RESTART_ACK : 0, ours = 0;
+
+	if (our_smp2p == 0 || !((words->version >> 8) & SMP2P_RESTART_ACKS) ||
+	    !smem_peek(our_smp2p + SMP2P_AT_FLAGS, &ours, sizeof(ours)) || (ours & SMP2P_RESTART_ACK) == want) {
+		return;
+	}
+	smem_poke(our_smp2p + SMP2P_AT_FLAGS, (ours & ~SMP2P_RESTART_ACK) | want);
+	settle();
+	printf("mss: %u: SMP2P: the modem's restart mark is %u: acknowledged\n", step, words->flags & SMP2P_RESTART_DONE);
+	ring(IPC_MODEM_SMP2P, "the modem's SMP2P doorbell");
+}
+
 static uint32_t
 slave_kernel(const struct smp2p *words)
 {
@@ -1094,6 +1130,7 @@ step_start(void)
 			}
 			last = words;
 			have = true;
+			smp2p_acknowledge(&words);
 			state = slave_kernel(&words);
 			if ((state & MODEM_READY) && !ready) {
 				ready = true;
@@ -1198,11 +1235,12 @@ modem_words(struct smp2p *words)
 	return smem_peek(at, words, sizeof(*words)) && words->magic == SMP2P_MAGIC;
 }
 
-/* A change in the modem's item: said (SMP2P's restart handshake is not needed on a first start). */
+/* A change in the modem's item: said, and its restart mark acknowledged. */
 static void
 modem_listen(const struct smp2p *words)
 {
 	show_smp2p("the link: the modem's item changes", words);
+	smp2p_acknowledge(words);
 }
 
 static void
@@ -2398,6 +2436,16 @@ locator_receive(__unused void *context, uint32_t node, uint32_t port, const void
 		a[6] = 0;
 		error = qrtr_send(serve_locator, node, port, a, at);
 		printf("mss: 11: A DOMAIN HAS FAILED: \"%s\": \"%s\" (answer %s)\n", name, reason, error == 0 ? "sent" : "NOT SENT");
+		{
+			struct smp2p words;
+
+			if (modem_words(&words)) {
+				show_smp2p("at the domain's failure the modem's item says", &words);
+			} else {
+				printf("mss: 11: at the domain's failure there is NO SMP2P ITEM of the modem's\n");
+			}
+			show_partition("us and the modem, at the domain's failure", SMEM_US, SMEM_MODEM);
+		}
 		return;
 	}
 	if (length < 7 || q[0] != 0 || (q[3] | q[4] << 8) != LOCATOR_DOMAIN_LIST) {
@@ -3259,14 +3307,101 @@ step_serve(void)
 	return true;
 }
 
+/* ---- step 12: the Wi-Fi firmware's service (willow_wlan.c) ---------------------------------------------- */
+
+extern bool willow_wlan_start(uint32_t step, const struct redwood_qrtr_ops *qrtr, bool more);
+extern bool willow_wlan_driver(uint32_t step);
+extern bool willow_wlan_prepare(uint32_t steps);
+bool willow_modem_file(const char *name, uint8_t **bytes, uint32_t *size);
+bool willow_modem_give(const char *what, uint64_t phys, uint64_t size, const uint32_t *owners, unsigned count);
+
+/* a whole file of the partition "modem"'s IMAGE, in memory of its own (kfree_data(), its size) */
+bool
+willow_modem_file(const char *name, uint8_t **bytes, uint32_t *size)
+{
+	uint32_t first;
+
+	if (!image_file(name, size, &first) || *size == 0 || *size > 1024 * 1024) {
+		return false;
+	}
+	*bytes = kalloc_data(*size, Z_WAITOK);
+	if (*bytes != NULL && file_read(first, 0, *bytes, *size) != 0) {
+		kfree_data(*bytes, *size);
+		*bytes = NULL;
+	}
+	return *bytes != NULL;
+}
+
+/* MP_ASSIGN: memory that is ours alone to other owners (read and write) instead of us; four at most */
+bool
+willow_modem_give(const char *what, uint64_t phys, uint64_t size, const uint32_t *owners, unsigned count)
+{
+	vm_offset_t page = 0;
+	uint64_t answer = 0, base;
+	uint64_t *region, *ext;
+	uint32_t *source, *destination;
+	int32_t result;
+
+	if (count == 0 || count > 4 || kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return false;
+	}
+	base = kvtophys(page);                          /* the tables as in rmtfs_memory_setup() */
+	region = (uint64_t *)page;
+	source = (uint32_t *)(page + 64);
+	destination = (uint32_t *)(page + 128);
+	ext = (uint64_t *)(page + 256);
+	region[0] = phys;
+	region[1] = size;
+	source[0] = VMID_HLOS;
+	for (unsigned i = 0; i < count; i++) {
+		destination[6 * i] = owners[i];
+		destination[6 * i + 1] = SCM_PERM_RW;
+	}
+	ext[0] = 4;
+	ext[1] = base + 128;
+	ext[2] = count * 24;
+	ext[3] = 0;
+	to_memory_range(page, PAGE_SIZE);
+	result = scm_ext(what, SCM_MP_ASSIGN, SCM_ASSIGN_ARGUMENTS, base, 16, base + 64, base + 256, &answer);
+	kmem_free(kernel_map, page, PAGE_SIZE);
+	if (result != 0 || answer != 0) {
+		printf("mss: %u: TRUSTZONE DOES NOT GIVE %#llx, %#llx bytes, TO %u OWNERS: %d, %#llx\n", step, phys, size, count, result,
+		    answer);
+	}
+	return result == 0 && answer == 0;
+}
+
+static bool
+step_wlan(void)
+{
+	if (wlfw_port == 0) {
+		return false;
+	}
+	return willow_wlan_start(step, &qrtr_ops, mss_step > step);
+}
+
+/* ---- steps 13 and 14: the radio's driver, Linux's ath10k (willow_wlan.c, redwood_lx.c, wifi/lx) ------------- */
+
+static bool
+step_driver(void)
+{
+	return willow_wlan_driver(step);
+}
+
 /* ---- the sequence ------------------------------------------------------------------------------ */
 
 static void
 mss_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	static bool (*const steps[])(void) = { NULL, step_smem, step_partition, step_header, step_tz_header, step_image, step_items,
-		                               step_start, step_queues, step_link, step_qrtr, step_serve };
+		                               step_start, step_queues, step_link, step_qrtr, step_serve, step_wlan,
+		                               step_driver };
 
+	if (!willow_wlan_prepare(mss_step)) {
+		printf("mss: no memory for the radio in one piece: the driver is left out\n");
+		mss_step = 12;
+	}
 	IOSleep(2000);                          /* (the storage driver's page is up by then) */
 	for (step = 1; step <= mss_step && step < sizeof(steps) / sizeof(steps[0]); step++) {
 		if (!steps[step]()) {
@@ -3287,6 +3422,9 @@ redwood_mss_init(void)
 	if (!PE_parse_boot_arg_str("device", device, sizeof(device)) || strcmp(device, "willow") != 0 ||
 	    !PE_parse_boot_argn("mss_step", &mss_step, sizeof(mss_step)) || mss_step == 0) {
 		return;
+	}
+	if (mss_step >= 14) {
+		redwood_lx_net_early();         /* (iOS's Wi-Fi side looks for the radio's interface once, as it starts) */
 	}
 	if (kernel_thread_start(mss_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

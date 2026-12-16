@@ -57,6 +57,7 @@ extern void redwood_torch_quiesce(void);
 extern void redwood_camera_quiesce(void);
 extern void redwood_mic_quiesce(void);
 extern void redwood_ufs_quiesce(void);
+extern void redwood_disk_sync(void);            /* the same file: what memory still holds of the volumes on the flash */
 extern void redwood_var_save_on_return(void);   /* bsd/dev/redwood_ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
 
@@ -328,6 +329,27 @@ struct msgbuf {
 };
 extern struct msgbuf *msgbufp;
 
+/*
+ * willow: the log of this run as the loader would write it (kern.redwood.willow_log, bsd/dev/redwood_battery.c):
+ * `len' bytes from `at' on, counted from the first that is still there, into `out'; how many there were. With
+ * the lock not taken: a line being written meanwhile may come out torn at the ring's seam, and that is all.
+ */
+uint32_t willow_log_read(uint32_t at, char *out, uint32_t len);
+
+uint32_t
+willow_log_read(uint32_t at, char *out, uint32_t len)
+{
+	uint32_t ring = loader_log_ring_at, given = 0;
+	bool wrapped = loader_log_wrapped && !loader_log_linear;
+	uint32_t total = wrapped ? LOADER_LOG_HEAD + LOADER_LOG_RING : loader_log_len;
+
+	for (; given < len && at < total; at++, given++) {
+		out[given] = loader_log[!wrapped || at < LOADER_LOG_HEAD ? at :
+		    LOADER_LOG_HEAD + (at - LOADER_LOG_HEAD + ring) % LOADER_LOG_RING];
+	}
+	return given;
+}
+
 static void
 loader_log_puts(const char *s)
 {
@@ -522,6 +544,17 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
 /* Where the next restart goes: 0 the usual (iOS again), 3 recovery (sysctl kern.redwood.reboot_to, bsd/dev/redwood_ufs.c) */
 extern int redwood_reboot_to;
 
+void redwood_reset_now(int what);
+
+/*
+ * On willow the loader does the rest itself (2026-12-16). Coming back to it the long way -- the GPU, the Wi-Fi DSP and
+ * the audio DSP stopped one by one, the processors sent home -- has the phone reset on the way once Wi-Fi is up, and so
+ * "power off" started iOS again. What "reset_now" asks for has worked every time, Wi-Fi or not: the loader, which has
+ * been watching all the while, takes the storage back, writes the log and has the PMIC switch off. The long way stays
+ * for a loader that does not answer.
+ */
+#define REDWOOD_LOADER_ANSWERS_MS       20000
+
 static void
 redwood_halt_to_loader(uint64_t halt, bool save_var)
 {
@@ -535,7 +568,14 @@ redwood_halt_to_loader(uint64_t halt, bool save_var)
 	loader_live.halt = halt;
 	if (save_var) {
 		redwood_var_save_on_return();
+	} else {
+		redwood_disk_sync();
 	}
+	redwood_reset_now((int)halt);
+	for (unsigned waited = 0; waited < REDWOOD_LOADER_ANSWERS_MS; waited += 100) {
+		delay_for_interval(100, NSEC_PER_MSEC);
+	}
+	loader_live.halt = halt;
 	redwood_adreno_stop();
 	redwood_wifi_stop();
 	redwood_adsp_stop();
@@ -559,9 +599,11 @@ redwood_reboot_to_loader(int howto)
 	 * Into recovery is the computer's round trip (rcon's "reboot recovery", reboot(2) straight from a
 	 * running system): no save of /var on the way, the periodic one has it. Run 53 asked var_store for
 	 * one from inside reboot_kernel() with every program still running, and the kernel never came
-	 * back -- the phone stayed in iOS until held off.
+	 * back -- the phone stayed in iOS until held off. Nor for iOS's own: launchd has stopped every program by now,
+	 * var_store with them (it saves as it is told to stop), and asking it here only kept the last screen up for the
+	 * full minute it is given (2026-12-16). What memory holds of the volumes on the flash is written either way.
 	 */
-	redwood_halt_to_loader(halt, halt != REDWOOD_HALT_RECOVERY);
+	redwood_halt_to_loader(halt, false);
 }
 
 /*

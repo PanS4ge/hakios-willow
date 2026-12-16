@@ -172,7 +172,12 @@ static bool split_open;                 /* a frame's window has begun */
 static bool split_closing;              /* ... and frame_end() has been: it closes as the entry it is in returns */
 static uint64_t split_began;            /* ... at this tick */
 static uint64_t split_frame, split_entries, split_mesa_in, split_mesa_out;
-static uint64_t split_slot[0x440 / 8];  /* (SLOTS, defined below) each entry's own total */
+/*
+ * each entry's own total. SLOTS, defined below, is a number of entries, not of bytes: with 0x440 / 8 here the
+ * times of most entries were added to whatever came after the array -- formats[] among it, whose names summary()
+ * prints every 200 frames: backboardd died in strlen, SIGBUS, and iOS "resprang" (2026-12-16, and since the timing is here)
+ */
+static uint64_t split_slot[0x440];
 static void split_ab(uint64_t frame, uint64_t flush);
 #define EAGL_TIME_BEGIN \
 	uint64_t entry_t0 = mach_absolute_time(); \
@@ -4016,6 +4021,7 @@ my_glDeleteProgram(void *context, GLuint name)
 #undef EAGL_GEN_TABLE
 
 _Static_assert(EAGL_TABLE_SIZE <= SLOTS * 8, "the table has grown");
+_Static_assert(sizeof(split_slot) / sizeof(split_slot[0]) == SLOTS, "one total for each entry");
 
 /* ---- EAGLContext ---------------------------------------------------------------------------------- */
 

@@ -48,6 +48,14 @@
  * without coming up. `bootok` is the "came up": the watcher says it once the run has lasted
  * BOOTOK_AFTER seconds, so a kernel or a userland that dies early is rolled back by itself.
  *
+ * willow with var_disk=1: /private/var is an HFS+ volume on the flash itself (init.c, mount_var_disk) and there is
+ * nothing to pack. `watch' and `save' then only have the system write out what it still holds in memory, and the
+ * archive stays as it was on the day it was unpacked into the volume: a copy to go back to. Two more words for that:
+ *
+ *   var_store fill          what `load' does, for a volume that is new: 0 only if all of it went in, or if
+ *                           there is no archive at all (a phone's first start)
+ *   var_store pack          pack the volume into the store after all: the copy, as it is today
+ *
  * What is left out: sockets and devices, which the daemons of a new boot make for themselves, and
  * the directories in SKIP below, which hold what only this boot can mean (its runtime sockets, its
  * swap, its logs) or what is grafted from a read-only image at every boot anyway.
@@ -247,6 +255,15 @@ boot_arg_number(const char *name)
 		}
 	}
 	return 0;
+}
+
+/* Is the data volume one on the flash, and not in memory? */
+static int
+on_disk(void)
+{
+	char type[16];
+
+	return filesystem_of(ROOT, type) == 0 && strcmp(type, "hfs") == 0;
 }
 
 static int
@@ -535,6 +552,8 @@ stream_start(int slot, uint64_t bytes)
 
 /* ---- the slots ---- */
 
+static int store_unread;                 /* a slot could not be read, or holds an archive of ours that is damaged */
+
 /* The slot's header, if it is one of ours and says of itself what it should. */
 static int
 read_head(int slot, struct head *into)
@@ -543,11 +562,15 @@ read_head(int slot, struct head *into)
 	struct head *h = (struct head *)block;
 
 	if (!device_read(slot_at(slot), block, BLOCK)) {
+		store_unread = 1;
 		return 0;
 	}
-	if (memcmp(h->magic, HEAD_MAGIC, sizeof(h->magic)) != 0 || h->version != HEAD_VERSION ||
-	    h->slot != (uint32_t)slot || h->bytes > (uint64_t)slot_bytes - BLOCK ||
+	if (memcmp(h->magic, HEAD_MAGIC, sizeof(h->magic)) != 0) {
+		return 0;
+	}
+	if (h->version != HEAD_VERSION || h->slot != (uint32_t)slot || h->bytes > (uint64_t)slot_bytes - BLOCK ||
 	    h->head_crc != head_checksum(h)) {
+		store_unread = 1;
 		return 0;
 	}
 	*into = *h;
@@ -861,6 +884,9 @@ pack_tree(const char *relative)
 	if (lstat(path, &st) != 0) {
 		return 1;
 	}
+	if (strcmp(relative, ".willow-filled") == 0) {
+		return 1;               /* of the volume, not of what is in it (init.c, VAR_FILLED) */
+	}
 	if (relative[0] != 0 && !pack_one(relative, &st)) {
 		return 0;
 	}
@@ -1078,6 +1104,7 @@ restore_acl(uint8_t *value, uint32_t vlen)
 #define RETRY_MS        2000
 static uint64_t retry_ms_left = RETRY_MS;
 
+static uint64_t missing_files;            /* names of the archive that could not be made at all */
 static int jb_there = -1;                 /* JB_ROOT holds the grafted prefix: unpacked there */
 
 static int
@@ -1101,6 +1128,7 @@ whole_path(const char *relative, uint32_t len)
 			jb_there = stat(JB_ROOT "/procursus", &st) == 0;
 		}
 		if (!jb_there) {
+			missing_files++;
 			return 0;
 		}
 		strcpy(path, JB_ROOT);
@@ -1171,6 +1199,7 @@ unpack_one(int make)
 			out_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, (int)e.mode);
 			if (out_fd < 0) {
 				printf("var_store: %s cannot be made: %s\n", path, strerror(errno));
+				missing_files++;
 			} else {
 				made_files++;
 			}
@@ -1354,6 +1383,8 @@ pass(const struct head *h, int make)
 	return 1;
 }
 
+static int load_complete;                /* everything of the archive went in, or there is none */
+
 static int
 load(void)
 {
@@ -1364,6 +1395,7 @@ load(void)
 	best = newest(&h);
 	if (best < 0) {
 		printf("var_store: no store yet: /private/var stays as init made it\n");
+		load_complete = !store_unread;
 		return 1;
 	}
 	printf("var_store: slot %d: generation %llu of %llu seconds, %llu entries, %llu bytes\n", best,
@@ -1404,6 +1436,10 @@ load(void)
 		printf("var_store: %llu files did not fit: %llu bytes of them are not there\n",
 		    (unsigned long long)short_files, (unsigned long long)lost_bytes);
 	}
+	if (missing_files != 0) {
+		printf("var_store: %llu files could not be made\n", (unsigned long long)missing_files);
+	}
+	load_complete = short_files == 0 && missing_files == 0;
 	return 1;
 }
 
@@ -1630,6 +1666,49 @@ watch(int seconds)
 	}
 }
 
+/*
+ * The same with the volume on the flash: nothing to pack, only what the system has not written yet (it keeps a
+ * file's new pages until it needs the room). Every `seconds', and before the run ends.
+ */
+#define DISK_SYNC_EVERY 30
+
+static int
+watch_disk(int seconds)
+{
+	uint64_t last, started;
+	struct timeval tv = { 0, 0 };
+
+	if (sysctl_set_int("kern.redwood.var_save", VAR_SAVE_IDLE) != 0) {
+		printf("var_store: the kernel takes no saver (%s): it writes out what it holds by itself\n", strerror(errno));
+	}
+	block_sigterm();
+	printf("var_store: /private/var is on the flash: what memory holds of it is written out every %d seconds\n", seconds);
+	gettimeofday(&tv, NULL);
+	last = started = (uint64_t)tv.tv_sec;
+	for (int said_ok = 0;;) {
+		int state = VAR_SAVE_NONE, wanted, ending;
+
+		gettimeofday(&tv, NULL);
+		if (!said_ok && (uint64_t)tv.tv_sec - started >= BOOTOK_AFTER) {
+			said_ok = 1;
+			(void)bootok();
+		}
+		wanted = sysctl_int("kern.redwood.var_save", &state) == 0 && state == VAR_SAVE_WANTED;
+		ending = sigterm_pending();
+		/* (the clock may have been set back: then at once) */
+		if (wanted || ending || (uint64_t)tv.tv_sec < last || (uint64_t)tv.tv_sec - last >= (uint64_t)seconds) {
+			sync();
+			last = (uint64_t)tv.tv_sec;
+		}
+		if (wanted || ending) {
+			/* answered; or gone before the kernel asks, which then does the last of it itself */
+			(void)sysctl_set_int("kern.redwood.var_save", wanted ? VAR_SAVE_DONE : VAR_SAVE_NONE);
+			return 1;
+		}
+		usleep(500000);
+	}
+}
+
 /* A line saying when, for a run to leave behind and the next one to find. */
 static int
 stamp(const char *where)
@@ -1705,19 +1784,29 @@ main(int argc, char **argv, char **envp)
 			printf("var_store: not asked to keep the data volume (var_store=1): nothing to watch\n");
 			return 0;
 		}
+		if (on_disk()) {
+			return watch_disk(DISK_SYNC_EVERY) ? 0 : 1;
+		}
 		return watch((int)(argc > 2 ? parse_number(argv[2]) : boot_arg_number("var_save_every"))) ? 0 : 1;
 	}
-	fd = open(store_device, strcmp(what, "load") == 0 || strcmp(what, "show") == 0 ? O_RDONLY : O_RDWR, 0);
+	if (strcmp(what, "save") == 0 && on_disk()) {
+		sync();
+		printf("var_store: /private/var is on the flash: written out (the copy in the store: var_store pack)\n");
+		return 0;
+	}
+	fd = open(store_device, strcmp(what, "load") == 0 || strcmp(what, "fill") == 0 || strcmp(what, "show") == 0 ? O_RDONLY : O_RDWR, 0);
 	if (fd < 0) {
 		printf("var_store: %s: %s (the kernel takes writes with ufs_write=1)\n", store_device,
 		    strerror(errno));
 		return 1;
 	}
-	if (strcmp(what, "save") == 0) {
+	if (strcmp(what, "save") == 0 || strcmp(what, "pack") == 0) {
 		ok = claim() && save();
 		release();
 	} else if (strcmp(what, "load") == 0) {
 		ok = load();
+	} else if (strcmp(what, "fill") == 0) {
+		ok = load() && load_complete;
 	} else if (strcmp(what, "erase") == 0) {
 		ok = claim() && erase();        /* a write like any other: the claim first */
 		release();

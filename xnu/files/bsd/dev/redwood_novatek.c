@@ -31,6 +31,8 @@
  * nt36xxx_mem_map.h (Xiaomi's ginkgo-q-oss, drivers/input/touchscreen/nt36xxx_spi_c3j), and the
  * phone's own device tree (spi@4a88000, touchpad; qupv3_se2_spi_active).
  */
+#include <sys/param.h>
+#include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -489,6 +491,14 @@ nvt_write_byte(uint32_t address, uint8_t value)
 }
 
 /* `length` bytes of the chip's memory from `address` on. */
+/* kern.redwood.willow_touch_hz: how often the screen is asked for fingers while it is on; 0: touch_poll_us' (100) */
+static int touch_hz;
+SYSCTL_DECL(_kern_redwood);
+SYSCTL_INT(_kern_redwood, OID_AUTO, willow_touch_hz, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &touch_hz, 0,
+    "how often a second the touch screen is read, 50 to 240 (0: 100)");
+extern int willow_display_is_dark(void);       /* redwood_battery.c */
+extern void willow_touched(void);              /* redwood_osm.c */
+
 static bool
 nvt_read(uint32_t address, uint8_t *data, uint32_t length)
 {
@@ -742,6 +752,7 @@ nvt_poll(void)
 		if (!fingers[id].down) {
 			fingers[id] = (struct finger){ .down = true, .x = x, .y = y };
 			redwood_touch_post(REDWOOD_TOUCH_DOWN, id, x, y);
+			willow_touched();
 			posted++;
 			redwood_status(REDWOOD_STATUS_TOUCH, "ok, finger %u at %u,%u; %llu events", id, x * max_x / 65535,
 			    y * max_y / 65535, posted);
@@ -851,7 +862,14 @@ novatek_thread(__unused void *parameter, __unused wait_result_t result)
 			redwood_status(REDWOOD_STATUS_TOUCH, "FAILED: reads fail, gave up");
 			break;
 		}
-		delay_for_interval(poll_us, NSEC_PER_USEC);
+		/*
+		 * With the screen off 20 times a second is enough for whoever taps it to wake it (a tap is 80 ms
+		 * long); at 100 it was, with the USB port and the keys, what kept the processor from its rest.
+		 */
+		if (touch_hz >= 50 && touch_hz <= 240) {
+			poll_us = 1000000 / (uint32_t)touch_hz;
+		}
+		delay_for_interval(willow_display_is_dark() ? MAX(poll_us, 50000) : poll_us, NSEC_PER_USEC);
 	}
 out:
 	thread_terminate(current_thread());
