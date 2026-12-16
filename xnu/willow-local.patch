@@ -106,3 +106,16 @@
  
  __startup_data static struct mach_vm_range io_range;
  static SECURITY_READ_ONLY_LATE(vm_map_t) io_submap;
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -11315,8 +11315,8 @@
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_DEVICE) {
+ 		if (arm64_pmap_max_offset_default) {
+ 			max_offset_ret = arm64_pmap_max_offset_default;
+-		} else if (max_mem > 0xC0000000) {
+-			// devices with > 3GB of memory
++		} else if (max_mem > 0x80000000) {
++			// devices with > 3GB of memory (willow: and its 3040 MB, or mediaserverd has no room for 12-megapixel photographs)
+ 			max_offset_ret = ARM64_MAX_OFFSET_DEVICE_LARGE;
+ 		} else if (max_mem > 0x40000000) {
+ 			// devices with > 1GB and <= 3GB of memory

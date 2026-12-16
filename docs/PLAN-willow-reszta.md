@@ -499,7 +499,7 @@ boot-arg `willow_power=0`.
 
 - ekran ładowania (wyłączony telefon + ładowarka): bez tekstu, gaśnie po 8 s, klik power gasi i zapala,
   przytrzymanie 1,5 s włącza telefon;
-- **kamery: systemowy Aparat pokazuje obraz z OV8856** (16.12, zwykły obraz z Wi-Fi). Zostało: zapis zdjęcia do sprawdzenia,
+- **kamery: systemowy Aparat pokazuje obraz z OV8856 i zapisuje zdjęcia** (16.12, zwykły obraz z Wi-Fi). Zostało: Live Photo, filmy,
   przednia i główna 48 MP, kolory. Szczegóły: `docs/willowcam.md`;
 - ekran ładowania: gasi też podświetlenie (układ KTD3137 po I2C); wgrane, czeka na potwierdzenie użytkownika;
 - Ustawienia > HackiOS Willow: sekcja „Vibeowanie” (dawniej „Claude”) jest widoczna tylko w czasie pracy.

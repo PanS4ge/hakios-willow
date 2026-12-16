@@ -24,6 +24,16 @@ pasy (sam iOS); `willow_cam_mode` 1 = 3264x2448 (**nie sprawdzone**); `willow_ca
 Rejestry sensora: `python -I tools/willow-camtable.py ov8856.c camera-ov8856.tab` z pliku Linuksa (GPL, **nie trafia do repo**),
 wynik do `willow-hackios-userland/fw-camera/`. Plik w `/private/var/mobile/Library/Willow/` ma pierwszeństwo: tylko do prób.
 
+Zapis zdjęcia (16.12: działa, JPEG 4032x3024 powiększony z klatki 1632x1224):
+- mediaserverd padał na pierwszym zdjęciu: `MiniIOSurface: cannot map surface … into the client`. Zabrakło mu **adresów**, nie
+  pamięci: XNU daje programom mniejszą przestrzeń, gdy RAM <= 3 GB, a tu jest 3040 MB. Próg w `pmap_max_64bit_offset` to teraz 2 GB;
+- HEIC koduje procesor, ok. 6,5 s: kto zamknie Aparat wcześniej, traci zdjęcie. `willow_scale` ustawia raz (znacznik
+  `WillowPhotoDefaults`) JPEG (`CAMUserPreferenceCaptureEncodingBehavior` = 1) i Live Photo wyłączone (`…DesiredIrisMode` = 0);
+- Live Photo nie działa: film kończy się błędem AVFoundation -11800;
+- ikona na ekranie początkowym: SpringBoard pyta MobileGestalt o `still-camera`, a ten odpowiada z pamięci podręcznej w /var.
+  `willow_scale` wpisuje tam 1 (CacheData, bajt 496; `rear-facing-camera` 3616). Miejsce dowolnego klucza: wpis w tablicy
+  libMobileGestalt, 16 bitów pod 0x9a, razy 8. Loader dodaje też `/arm-io/isp` z `camera-rear`.
+
 Pułapki:
 - wywracanie telefonu przy sondzie = pełna pula `ml_io_map` (8 MB): `kmem_alloc(io_submap, 393216) failed with 3`.
   `IO_MAP_SIZE` 32 MB (`xnu/willow-local.patch`). To nie był TrustZone ani modem;
@@ -31,7 +41,7 @@ Pułapki:
 - SMMU: jeden wpis 0x420/maska 3 jest odrzucany (odczyt 0); trzeba dwóch z drzewa urządzeń: 0x420/0 i 0x421/2;
 - tryby 3264x2448 i 1632x1224 w ov8856.c mają własny reset i PLL pod inny kwarc: przy 19,2 MHz trzeba je pominąć.
 
-Czego brakuje: zapis zdjęcia nie sprawdzony; przednia kamera (OV13855?) czarna; główna 48 MP; strojenie kolorów
+Czego brakuje: Live Photo; filmy nie sprawdzone; przednia kamera (OV13855?) czarna; główna 48 MP; strojenie kolorów
 (`/redwood/fw/camera-<nazwa>.isp`); przy ruchu widać czasem poziome rozcięcie obrazu (linia w poprzek linii sensora, więc raczej
 rysowanie na ekran niż VFE).
 
