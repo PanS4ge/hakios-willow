@@ -55,15 +55,20 @@ say(const char *format, ...)
 #define printf say
 
 static LCK_GRP_DECLARE(net_lck_grp, "redwood-net");
-static LCK_MTX_DECLARE(net_tx_lock, &net_lck_grp);
-static const struct redwood_net_link *net_link;
-static bool net_link_up;
-static ifnet_t net_ifp;
+static LCK_MTX_DECLARE(net_tx_lock_0, &net_lck_grp);
+static LCK_MTX_DECLARE(net_tx_lock_1, &net_lck_grp);
 
-/* What has gone through: said once a minute while anything moves. */
-static struct {
-	uint64_t sent, received, sent_bytes, received_bytes, dropped_out, dropped_in;
-} net_count;
+/* An interface and the link it is on; its number is its place here. */
+static struct net_if {
+	lck_mtx_t *tx_lock;
+	const struct redwood_net_link *link;
+	bool up;
+	ifnet_t ifp;
+	/* what has gone through: said once a minute while anything moves */
+	struct {
+		uint64_t sent, received, sent_bytes, received_bytes, dropped_out, dropped_in;
+	} count;
+} net_ifs[2] = { { .tx_lock = &net_tx_lock_0 }, { .tx_lock = &net_tx_lock_1 } };
 
 /*
  * Boot-arg net_trace=N: a line in the log for each of the first N frames, either way.
@@ -142,22 +147,23 @@ trace_packet(mbuf_t packet, size_t length)
 static errno_t
 net_output(ifnet_t ifp, mbuf_t packet)
 {
+	struct net_if *net = ifnet_softc(ifp);
 	size_t length = mbuf_pkthdr_len(packet);
 	bool sent = false;
 
-	if (length <= REDWOOD_NET_FRAME_MAX && net_link_up) {
+	if (length <= REDWOOD_NET_FRAME_MAX && net->up) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 		trace_packet(packet, length);
-		lck_mtx_lock(&net_tx_lock);
-		sent = net_link->transmit(packet, length);
-		lck_mtx_unlock(&net_tx_lock);
+		lck_mtx_lock(net->tx_lock);
+		sent = net->link->transmit(packet, length);
+		lck_mtx_unlock(net->tx_lock);
 	}
 	if (sent) {
-		net_count.sent++;
-		net_count.sent_bytes += length;
+		net->count.sent++;
+		net->count.sent_bytes += length;
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
 	} else {
-		net_count.dropped_out++;
+		net->count.dropped_out++;
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 	}
 	mbuf_freem(packet);
@@ -166,8 +172,10 @@ net_output(ifnet_t ifp, mbuf_t packet)
 
 /* A frame has arrived. */
 void
-redwood_net_input(const uint8_t *frame, size_t length)
+redwood_net_input(const struct redwood_net_link *link, const uint8_t *frame, size_t length)
 {
+	struct net_if *net = &net_ifs[link->unit];
+	ifnet_t ifp = net->ifp;
 	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
 	unsigned int chunks = 1;
 	mbuf_t packet = NULL;
@@ -185,26 +193,38 @@ redwood_net_input(const uint8_t *frame, size_t length)
 			    a[27], frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]);
 		}
 	}
-	if (net_ifp == NULL || length < ETHER_HDR_LEN || length > REDWOOD_NET_FRAME_MAX ||
+	/*
+	 * rcon's port (userland/src/rcon.c: a console without a password, for whoever holds the cable) is
+	 * nobody's business on the air: a radio's frames to it end here.
+	 */
+	if (link->wireless && length >= ETHER_HDR_LEN + 28 && frame[12] == 0x08 && frame[13] == 0x00 && frame[23] == IPPROTO_TCP) {
+		size_t ports = ETHER_HDR_LEN + 4 * (frame[14] & 0xf);
+
+		if (ports + 4 <= length && (frame[ports + 2] << 8 | frame[ports + 3]) == 2323) {
+			net->count.dropped_in++;
+			return;
+		}
+	}
+	if (ifp == NULL || net->link != link || length < ETHER_HDR_LEN || length > REDWOOD_NET_FRAME_MAX ||
 	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
-		net_count.dropped_in++;
+		net->count.dropped_in++;
 		return;
 	}
 	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
 		mbuf_freem(packet);
-		net_count.dropped_in++;
+		net->count.dropped_in++;
 		return;
 	}
 	/* as every Ethernet driver hands a frame up: the header noted and stepped over */
 	header = mbuf_data(packet);
-	mbuf_pkthdr_setrcvif(packet, net_ifp);
+	mbuf_pkthdr_setrcvif(packet, ifp);
 	mbuf_pkthdr_setheader(packet, header);
 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
-	bpf_tap_in(net_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
-	net_count.received++;
-	net_count.received_bytes += length;
-	ifnet_input(net_ifp, packet, &stats);
+	bpf_tap_in(ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
+	net->count.received++;
+	net->count.received_bytes += length;
+	ifnet_input(ifp, packet, &stats);
 }
 
 static unsigned net_ioctls_said;
@@ -212,6 +232,8 @@ static unsigned net_ioctls_said;
 static errno_t
 net_ioctl(ifnet_t ifp, u_long command, void *data)
 {
+	struct net_if *net = ifnet_softc(ifp);
+	const struct redwood_net_link *net_link = net->link;
 	/* (a radio says it is one here too: IO80211.framework lists the interfaces whose media is 802.11) */
 	const int media[] = { (net_link->wireless ? IFM_IEEE80211 : IFM_ETHER) | IFM_AUTO };
 	struct ifreq *request = data;
@@ -226,7 +248,7 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		proc_selfname(who, sizeof(who));
 		if (strcmp(who, "configd") != 0) {
 			net_ioctls_said++;
-			printf("net: en0 is asked %#lx by %s\n", command, who);
+			printf("net: en%u is asked %#lx by %s\n", net_link->unit, command, who);
 		}
 	}
 	switch (command) {
@@ -244,7 +266,7 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		    CAST_USER_ADDR_T(((struct ifmediareq32 *)media_request)->ifmu_ulist);
 		media_request->ifm_active = media_request->ifm_current = media[0];
 		media_request->ifm_mask = 0;
-		media_request->ifm_status = IFM_AVALID | (net_link_up ? IFM_ACTIVE : 0);
+		media_request->ifm_status = IFM_AVALID | (net->up ? IFM_ACTIVE : 0);
 		if (list != USER_ADDR_NULL && media_request->ifm_count > 0) {
 			error = copyout(media, list, sizeof(media));
 		}
@@ -289,39 +311,43 @@ net_link_event(ifnet_t ifp, uint32_t code)
 }
 
 void
-redwood_net_link_state(bool up)
+redwood_net_link_state(const struct redwood_net_link *link, bool up)
 {
-	if (net_ifp == NULL || up == net_link_up) {
+	struct net_if *net = &net_ifs[link->unit];
+
+	if (net->ifp == NULL || net->link != link || up == net->up) {
 		return;
 	}
-	net_link_up = up;
-	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
-	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+	net->up = up;
+	printf("net: en%u: the link (%s) is %s\n", link->unit, link->name, up ? "up" : "down");
+	net_link_event(net->ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }
 
 /* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */
 static void
-net_thread(__unused void *parameter, __unused wait_result_t result)
+net_thread(void *parameter, __unused wait_result_t result)
 {
+	struct net_if *net = parameter;
+	const struct redwood_net_link *net_link = net->link;
 	uint64_t said = 0, total;
 	unsigned quiet = 0;
 
 	for (unsigned tick = 1;; tick++) {
 		quiet = net_link->poll != NULL && net_link->poll() ? 0 : quiet + 1;
 		/* about once a minute, if anything has moved since */
-		total = net_count.sent + net_count.received + net_count.dropped_out + net_count.dropped_in;
+		total = net->count.sent + net->count.received + net->count.dropped_out + net->count.dropped_in;
 		if (tick % 8192 == 0 && total != said) {
 			said = total;
 			struct ifnet_stats_param ifs = {};
 
-			printf("net: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
-			    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
-			    net_count.dropped_out, net_count.dropped_in);
+			printf("net: en%u: so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
+			    net_link->unit, net->count.sent, net->count.sent_bytes, net->count.received, net->count.received_bytes,
+			    net->count.dropped_out, net->count.dropped_in);
 			/* where a frame handed up goes: the stack's own counts (no protocol = not IPv4 nor ARP for it) */
-			if (net_ifp != NULL && ifnet_stat(net_ifp, &ifs) == 0) {
+			if (net->ifp != NULL && ifnet_stat(net->ifp, &ifs) == 0) {
 				printf("net: the stack: %llu in, %llu errors, %llu with no protocol, %llu dropped; %llu out, %llu errors; "
 				    "flags %#x, extended %#x\n", ifs.packets_in, ifs.errors_in, ifs.no_protocol, ifs.dropped, ifs.packets_out,
-				    ifs.errors_out, ifnet_flags(net_ifp), ifnet_eflags(net_ifp));
+				    ifs.errors_out, ifnet_flags(net->ifp), ifnet_eflags(net->ifp));
 			}
 			printf("net: ARP: %u received (%u requests, %u replies); sent %u replies, %u requests, %u announcements; "
 			    "%u duplicate addresses\n", arpstat.received, arpstat.rxrequests, arpstat.rxreplies, arpstat.txreplies,
@@ -342,10 +368,11 @@ redwood_net_attach(const struct redwood_net_link *link)
 		 * the interface by itself: sockets are all that is asked of it so far.
 		 */
 		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
-		.uniqueid = "redwood-en0",
+		.uniqueid = link->unit == 0 ? "redwood-en0" : "redwood-en1",
 		.uniqueid_len = 11,
 		.name = "en",
-		.unit = 0,
+		.unit = link->unit,
+		.softc = &net_ifs[link->unit],
 		.family = IFNET_FAMILY_ETHERNET,
 		.subfamily = link->wireless ? IFNET_SUBFAMILY_WIFI : IFNET_SUBFAMILY_ANY,
 		.type = IFT_ETHER,
@@ -360,20 +387,21 @@ redwood_net_attach(const struct redwood_net_link *link)
 		.broadcast_len = ETHER_ADDR_LEN,
 	};
 	const uint8_t *address = link->address;
+	struct net_if *net = &net_ifs[link->unit];
 	ifnet_t ifp = NULL;
 	thread_t thread;
 	errno_t error;
 
-	if (net_link != NULL) {
-		printf("net: en0 is on %s already; %s is not attached\n", net_link->name, link->name);
+	if (net->link != NULL) {
+		printf("net: en%u is on %s already; %s is not attached\n", link->unit, net->link->name, link->name);
 		return false;
 	}
-	net_link = link;
-	net_link_up = link->up;
+	net->link = link;
+	net->up = link->up;
 	error = ifnet_allocate_extended(&init, &ifp);
 	if (error != 0) {
 		printf("net: the interface cannot be made: error %d\n", error);
-		net_link = NULL;
+		net->link = NULL;
 		return false;
 	}
 	ifnet_set_capabilities_enabled(ifp, 0, -1);
@@ -387,24 +415,24 @@ redwood_net_attach(const struct redwood_net_link *link)
 	if (error != 0) {
 		printf("net: the interface cannot be attached: error %d\n", error);
 		ifnet_release(ifp);
-		net_link = NULL;
+		net->link = NULL;
 		return false;
 	}
 	ifnet_set_lladdr(ifp, address, ETHER_ADDR_LEN);
 	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
-	net_ifp = ifp;
-	if (net_link_up) {
+	net->ifp = ifp;
+	if (net->up) {
 		net_link_event(ifp, KEV_DL_LINK_ON);
 	}
 	if (link->wireless) {
 		/* (a radio's address is the phone's own: not for the log; and iOS's Wi-Fi side finds the interface by a service) */
-		printf("net: en0 attached on %s (a radio), link %s\n", link->name, net_link_up ? "up" : "down");
+		printf("net: en0 attached on %s (a radio), link %s\n", link->name, net->up ? "up" : "down");
 		RedwoodWLANStart("en0", address);
 	} else {
-		printf("net: en0 attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", link->name, address[0],
-		    address[1], address[2], address[3], address[4], address[5], net_link_up ? "up" : "down");
+		printf("net: en%u attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", link->unit, link->name, address[0],
+		    address[1], address[2], address[3], address[4], address[5], net->up ? "up" : "down");
 	}
-	if (kernel_thread_start(net_thread, NULL, &thread) == KERN_SUCCESS) {
+	if (kernel_thread_start(net_thread, net, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 	return true;

@@ -173,7 +173,7 @@ menu_battery(int again)
 	static struct menu_battery shown;
 	static uint64_t read_at;
 	uint64_t now = READ_SYSREG(CNTVCT_EL0), freq = READ_SYSREG(CNTFRQ_EL0);
-	struct qg_reading qg = { 0, 0, -1 };
+	struct qg_reading qg = { 0, 0, -1, -1, 0 };
 
 	if (read_at == 0 || now - read_at >= freq) {
 		uint8_t usb = 0, limit = 0;

@@ -105,6 +105,12 @@ int redwood_lx_start(void);             /* the driver brought up on the radio as
 void redwood_lx_stop(void);             /* ... and down again, if it stayed up (a network joined) */
 int redwood_lx_prepare(void);           /* before all that: the memory the radio will be shown, taken; 0 or an errno */
 void redwood_lx_net_early(void);        /* ... and en0 made on the radio now, if the kernel was given its address */
+/* willow's radio (bsd/dev/willow_wlan.c), where redwood_wifi.c has another phone's: false/NULL/0 on that one */
+void redwood_wifi_is_willow(bool quiet);  /* from here on the radio's stream and SMMU are the Redmi Note 8T's; quiet: as wifi=1 */
+bool willow_wlan_wanted(void);          /* mss_step=14: the radio is to be en0 */
+bool willow_wlan_address(uint8_t *address);     /* its address, where the kernel was given none */
+bool willow_wlan_option(const char *name, uint32_t *value);     /* what mss_step=N stands for */
+const uint8_t *willow_wlan_file(const char *name, uint64_t *size);      /* a file by the name Linux has for it */
 bool redwood_wifi_dsp_is_up(void);      /* the DSP that runs the radio's firmware has been started and has a link */
 const uint8_t *redwood_wifi_driver_file(const char *name, uint64_t *size);     /* a file by the name Linux has for it */
 bool redwood_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address); /* memory shown to the radio */

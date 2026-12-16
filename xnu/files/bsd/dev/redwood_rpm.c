@@ -42,6 +42,7 @@ extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
 
 static int say(const char *format, ...) __printflike(1, 2);
+static volatile bool rpm_hush;                  /* willow_rpm_ask() is asking: not a line of it in the log */
 
 static int
 say(const char *format, ...)
@@ -49,6 +50,9 @@ say(const char *format, ...)
 	char line[400];
 	va_list list;
 
+	if (rpm_hush) {
+		return 0;
+	}
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
@@ -363,6 +367,27 @@ redwood_rpm_level(const char *what, bool mx, uint32_t level)
 		return false;
 	}
 	return rpm_ask_key(what, mx ? TYPE_RAIL_MX : TYPE_RAIL_CX, 0, KEY_LEVEL, level, "(level)");
+}
+
+/*
+ * For the governor in redwood_osm.c, which asks many times an hour: the memory bus (0: `value' in kHz), the
+ * rail MX (1) or CX (2: a level), with nothing said. False if the channel is not there or the RPM refuses.
+ */
+bool willow_rpm_ask(int what, uint32_t value);
+
+bool
+willow_rpm_ask(int what, uint32_t value)
+{
+	bool given;
+
+	if (!tx.found || !rx.found || ipc == 0 || redwood_rpm_done == 0) {
+		return false;
+	}
+	rpm_hush = true;
+	given = what == 0 ? rpm_ask("the memory bus (bimc)", TYPE_MEM_CLK, 0, value) :
+	    rpm_ask_key("a rail", what == 1 ? TYPE_RAIL_MX : TYPE_RAIL_CX, 0, KEY_LEVEL, value, "(level)");
+	rpm_hush = false;
+	return given;
 }
 
 static void

@@ -40,6 +40,7 @@
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <mach/thread_act.h>
 #include <mach/vm_param.h>
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
@@ -50,6 +51,7 @@
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
+#include <sys/sysproto.h>
 #include <sys/uio.h>
 #include <sys/redwood_input.h>
 #include <libkern/crc.h>
@@ -171,6 +173,7 @@ static uint8_t *ufs_buffer;             /* the loader's data buffer: filled by i
 static uint32_t ufs_buffer_size, ufs_parts, ufs_seq;
 static uint32_t ufs_bsize[BLOCK_MAX_PARTS];   /* the block size each device is counted in (spec_open sets 512) */
 static int ufs_bmajor = -1, ufs_cmajor = -1;
+static int ufs_vmajor = -1;             /* the volumes' inside userdata (var_disk=1); -1: there are none this run */
 static bool ufs_ready, ufs_dead;
 static uint64_t ufs_requests, ufs_errors, ufs_bytes, ufs_wait_us;
 static uint64_t ufs_copy_us;                    /* copying out of the loader's buffer */
@@ -222,6 +225,7 @@ static LCK_MTX_DECLARE(ufs_write_mtx, &ufs_lck_grp);
 #define VAR_SAVE_WANTED    2
 #define VAR_SAVE_DONE      3
 #define VAR_SAVE_MS        20000        /* at most this long on the way out (var_save_ms=N) */
+#define VAR_SAVE_MS_WILLOW 60000        /* ... where the store is an eMMC */
 
 static volatile int ufs_var_save = VAR_SAVE_NONE;
 static int ufs_var_busy_pid;
@@ -286,10 +290,11 @@ SYSCTL_PROC(_kern_redwood, OID_AUTO, var_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
  * redwood_reboot_to_loader() (osfmk/arm64/loader_return.c); the loader sets the PMIC's reason.
  */
 int redwood_reboot_to;
-SYSCTL_INT(_kern_redwood, OID_AUTO, reboot_to, CTLFLAG_RW | CTLFLAG_LOCKED, &redwood_reboot_to, 0,
+SYSCTL_INT(_kern_redwood, OID_AUTO, reboot_to, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &redwood_reboot_to, 0,
     "where the next restart goes: 0 iOS, 3 recovery");
 
 /* writing 1 (off), 2 (restart) or 3 (into recovery): the loader does it at once, no shutdown (loader_return.c) */
+void redwood_disk_sync(void);
 extern void redwood_reset_now(int what);
 
 static int
@@ -303,6 +308,7 @@ ufs_sysctl_reset_now(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 	if (what < 1 || what > 3) {
 		return EINVAL;
 	}
+	redwood_disk_sync();            /* there is no shutdown to do it */
 	redwood_reset_now(what);
 	return 0;
 }
@@ -521,8 +527,10 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 		/* the loader has read the blocks back and found them the same */
 		ufs_writes++;
 		ufs_write_bytes += bytes;
-		redwood_status(REDWOOD_STATUS_STORAGE, "ok; /var saved into %s, %llu MB written", ufs_store_name,
-		    ufs_write_bytes >> 20);
+		if (ufs_vmajor < 0) {
+			redwood_status(REDWOOD_STATUS_STORAGE, "ok; /var saved into %s, %llu MB written", ufs_store_name,
+			    ufs_write_bytes >> 20);
+		}
 		return 0;
 	}
 	started = mach_absolute_time();
@@ -590,7 +598,7 @@ redwood_ufs_read_named(const char *name, uint64_t offset, void *dst, uint64_t le
 bool
 redwood_ufs_dev(dev_t dev)
 {
-	return ufs_ready && ((ufs_bmajor >= 0 && major(dev) == ufs_bmajor) ||
+	return ufs_ready && ((ufs_bmajor >= 0 && major(dev) == ufs_bmajor) || (ufs_vmajor >= 0 && major(dev) == ufs_vmajor) ||
 	       (ufs_cmajor >= 0 && major(dev) == ufs_cmajor));
 }
 
@@ -878,25 +886,14 @@ ufs_cclose(dev_t dev, int flags, int devtype, proc_t p)
 	return ufs_close(dev, flags, devtype, p);
 }
 
+/* A buffer's worth of the `size' bytes of partition `part' that begin at its byte `base', in blocks of `bsize'. */
 static void
-ufs_strategy(buf_t bp)
+ufs_buf_io(buf_t bp, uint32_t part, uint64_t base, uint64_t size, uint32_t bsize)
 {
-	uint32_t part = (uint32_t)minor(buf_device(bp));
-	uint64_t offset, len, size;
+	uint64_t offset, len;
 	int error;
 
-	if (!ufs_ready || part >= ufs_parts) {
-		buf_seterror(bp, ENXIO);
-		buf_biodone(bp);
-		return;
-	}
-	if (!(buf_flags(bp) & B_READ) && !(ufs_write_fs && ufs_write_part >= 0 && part == (uint32_t)ufs_write_part)) {
-		buf_seterror(bp, EROFS);         /* this device never writes, but the data store */
-		buf_biodone(bp);
-		return;
-	}
-	size = ufs_part_bytes(part);
-	offset = (uint64_t)buf_blkno(bp) * ufs_bsize[part];
+	offset = (uint64_t)buf_blkno(bp) * bsize;
 	len = buf_count(bp);
 	if (offset >= size) {
 		buf_seterror(bp, offset == size ? 0 : EINVAL);
@@ -917,9 +914,9 @@ ufs_strategy(buf_t bp)
 	error = buf_map(bp, &data);
 	if (error == 0) {
 		if (buf_flags(bp) & B_READ) {
-			error = ufs_read(part, offset, (uint8_t *)data, len);
+			error = ufs_read(part, base + offset, (uint8_t *)data, len);
 		} else {
-			error = ufs_write(part, offset, (const uint8_t *)data, len);
+			error = ufs_write(part, base + offset, (const uint8_t *)data, len);
 		}
 		(void)buf_unmap(bp);
 	}
@@ -928,6 +925,24 @@ ufs_strategy(buf_t bp)
 		buf_seterror(bp, error);
 	}
 	buf_biodone(bp);
+}
+
+static void
+ufs_strategy(buf_t bp)
+{
+	uint32_t part = (uint32_t)minor(buf_device(bp));
+
+	if (!ufs_ready || part >= ufs_parts) {
+		buf_seterror(bp, ENXIO);
+		buf_biodone(bp);
+		return;
+	}
+	if (!(buf_flags(bp) & B_READ) && !(ufs_write_fs && ufs_write_part >= 0 && part == (uint32_t)ufs_write_part)) {
+		buf_seterror(bp, EROFS);         /* this device never writes, but the data store */
+		buf_biodone(bp);
+		return;
+	}
+	ufs_buf_io(bp, part, 0, ufs_part_bytes(part), ufs_bsize[part]);
 }
 
 static int
@@ -1092,6 +1107,192 @@ static const struct bdevsw ufs_bdevsw = {
 	.d_type     = D_DISK,
 };
 
+/*
+ * ---- willow: iOS's data on the flash itself (var_disk=1) ----
+ *
+ * Two pieces of userdata, past var_store's slots (8 to 24 GiB, left as they are: the copy to go back to), each with a
+ * block device of its own that writes, for an HFS+ volume in each (tools/willow-disk.sh makes them, empty and journaled):
+ *
+ *   /dev/ufs_willow_jb     4 GiB from 24 GiB    /private/preboot/jb-rw, the package manager's prefix
+ *   /dev/ufs_willow_data   the rest, from 28    /private/var
+ *
+ * Until then both lived in memory (miscfs/ramfs), some 580 MB of the phone's 4 GB, and all of it was written over
+ * again every ten minutes. The places are known to tools/willow-disk.sh and userland/src/init.c too.
+ * A write goes where the store's go (ufs_write: the loader's bounds and its read back hold for it); one is at most
+ * VOLUME_WRITE_MAX, so that a program's page of code never waits long behind it (4 MB took 300 ms).
+ */
+#define VOLUME_JB_AT            (24ULL << 30)
+#define VOLUME_JB_BYTES         (4ULL << 30)
+#define VOLUME_DATA_AT          (VOLUME_JB_AT + VOLUME_JB_BYTES)
+#define VOLUME_WRITE_MAX        (512u << 10)
+
+static struct {
+	const char *name;
+	uint64_t at, bytes;             /* in the partition, in bytes */
+	uint32_t bsize;                 /* of this device's blocks now (DKIOCSETBLOCKSIZE) */
+} ufs_volumes[] = {
+	{ "willow_jb", VOLUME_JB_AT, VOLUME_JB_BYTES, 512 },
+	{ "willow_data", VOLUME_DATA_AT, 0 /* to the end */, 512 },
+};
+#define VOLUMES                 (sizeof(ufs_volumes) / sizeof(ufs_volumes[0]))
+
+static int
+ufs_vopen(dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+{
+	return ufs_ready && (uint32_t)minor(dev) < VOLUMES ? 0 : ENXIO;
+}
+
+static void
+ufs_vstrategy(buf_t bp)
+{
+	uint32_t v = (uint32_t)minor(buf_device(bp));
+
+	if (!ufs_ready || v >= VOLUMES || ufs_write_part < 0) {
+		buf_seterror(bp, ENXIO);
+		buf_biodone(bp);
+		return;
+	}
+	ufs_buf_io(bp, (uint32_t)ufs_write_part, ufs_volumes[v].at, ufs_volumes[v].bytes, ufs_volumes[v].bsize);
+}
+
+static int
+ufs_vioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc_t p)
+{
+	uint32_t v = (uint32_t)minor(dev), wanted;
+
+	if (!ufs_ready || v >= VOLUMES) {
+		return ENXIO;
+	}
+	switch (cmd) {
+	case DKIOCGETBLOCKSIZE:
+		*(uint32_t *)data = ufs_volumes[v].bsize;
+		return 0;
+	case DKIOCSETBLOCKSIZE:
+		wanted = *(uint32_t *)data;
+		if (wanted < 512 || wanted > 4096 || (wanted & (wanted - 1)) != 0) {
+			return EINVAL;
+		}
+		ufs_volumes[v].bsize = wanted;
+		return 0;
+	case DKIOCGETPHYSICALBLOCKSIZE:
+		*(uint32_t *)data = 512;
+		return 0;
+	case DKIOCGETBLOCKCOUNT:
+		*(uint64_t *)data = ufs_volumes[v].bytes / ufs_volumes[v].bsize;
+		return 0;
+	case DKIOCISWRITABLE:
+	case DKIOCISSOLIDSTATE:
+		*(uint32_t *)data = 1;
+		return 0;
+	case DKIOCGETMAXBLOCKCOUNTREAD:
+		*(uint64_t *)data = ufs_buffer_size / ufs_volumes[v].bsize;
+		return 0;
+	case DKIOCGETMAXBLOCKCOUNTWRITE:
+		*(uint64_t *)data = VOLUME_WRITE_MAX / ufs_volumes[v].bsize;
+		return 0;
+	case DKIOCSYNCHRONIZE:
+	case DKIOCSYNCHRONIZECACHE:
+		return 0;               /* every write is on the flash, and read back, before it answers */
+	case DKIOCISVIRTUAL:
+		*(uint32_t *)data = 0;
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
+static int
+ufs_vpsize(dev_t dev)
+{
+	return ufs_ready && (uint32_t)minor(dev) < VOLUMES ? (int)ufs_volumes[minor(dev)].bsize : -1;
+}
+
+static const struct bdevsw ufs_vdevsw = {
+	.d_open     = ufs_vopen,
+	.d_close    = ufs_close,
+	.d_strategy = ufs_vstrategy,
+	.d_ioctl    = ufs_vioctl,
+	.d_dump     = eno_dump,
+	.d_psize    = ufs_vpsize,
+	.d_type     = D_DISK,
+};
+
+/* Their devices, when the command line asks for them and the store is the partition they are in */
+static void
+ufs_volumes_init(void)
+{
+	uint32_t wanted = 0;
+	uint64_t bytes;
+
+	if (!PE_parse_boot_argn("var_disk", &wanted, sizeof(wanted)) || wanted != 1 || ufs_write_fs) {
+		return;
+	}
+	if (ufs_write_part < 0 || strcmp(ufs_store_name, "userdata") != 0) {
+		printf("ufs: var_disk=1: no userdata that takes writes (ufs_write=1): iOS's data stays in memory\n");
+		return;
+	}
+	bytes = ufs_part_bytes((uint32_t)ufs_write_part) & ~4095ULL;
+	if (bytes < VOLUME_DATA_AT + (4ULL << 30)) {
+		printf("ufs: var_disk=1: userdata is too small for it (%llu bytes): iOS's data stays in memory\n", bytes);
+		return;
+	}
+	ufs_volumes[VOLUMES - 1].bytes = bytes - VOLUME_DATA_AT;
+	ufs_vmajor = bdevsw_add(-1, &ufs_vdevsw);
+	if (ufs_vmajor < 0) {
+		printf("ufs: var_disk=1: no device number to be had\n");
+		return;
+	}
+	for (uint32_t v = 0; v < VOLUMES; v++) {
+		if (devfs_make_node(makedev(ufs_vmajor, v), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_%s",
+		    ufs_volumes[v].name) == NULL) {
+			printf("ufs: no node for %s\n", ufs_volumes[v].name);
+		} else {
+			printf("ufs: /dev/ufs_%s: %llu MB of userdata from byte %llu on, for a filesystem\n", ufs_volumes[v].name,
+			    ufs_volumes[v].bytes >> 20, ufs_volumes[v].at);
+		}
+	}
+}
+
+/*
+ * What iOS has written and the memory still holds, onto the flash: before the loader takes the storage back or resets
+ * the phone. In a thread of its own and waited for at most UFS_SYNC_MS: whoever asks is on the way out, where
+ * a lock held by a program that is stopped must not keep the phone (what is missing then is what the volume's
+ * journal is for).
+ */
+#define UFS_SYNC_MS             15000
+
+static volatile bool ufs_synced;
+
+static void
+ufs_sync_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	(void)sync((proc_t)NULL, NULL, NULL);
+	ufs_synced = true;
+	thread_terminate(current_thread());
+}
+
+void
+redwood_disk_sync(void)
+{
+	uint64_t before = ufs_write_bytes, waited = 0;
+	thread_t thread;
+
+	if (!ufs_ready || ufs_vmajor < 0) {
+		return;
+	}
+	ufs_synced = false;
+	if (kernel_thread_start(ufs_sync_thread, NULL, &thread) != KERN_SUCCESS) {
+		return;
+	}
+	thread_deallocate(thread);
+	while (!ufs_synced && waited < UFS_SYNC_MS) {
+		IOSleep(10);
+		waited += 10;
+	}
+	printf("ufs: the data volume: %llu KB more onto the flash, %s after %llu ms\n", (ufs_write_bytes - before) >> 10,
+	    ufs_synced ? "done" : "NOT DONE", waited);
+}
+
 static const struct cdevsw ufs_cdevsw = {
 	.d_open       = ufs_copen,
 	.d_close      = ufs_cclose,
@@ -1120,9 +1321,10 @@ static const struct cdevsw ufs_cdevsw = {
 void
 redwood_var_save_on_return(void)
 {
-	uint32_t ms = VAR_SAVE_MS;
+	uint32_t ms = strcmp(ufs_store_name, "userdata") == 0 ? VAR_SAVE_MS_WILLOW : VAR_SAVE_MS;
 	uint64_t waited = 0;
 
+	redwood_disk_sync();            /* (with the data on the flash that is all there is to it) */
 	if (!ufs_ready || ufs_write_part < 0 || ufs_var_save != VAR_SAVE_IDLE) {
 		return;
 	}
@@ -1777,6 +1979,7 @@ redwood_ufs_init(void)
 			printf("ufs: nothing takes writes: no store among the partitions\n");
 		}
 	}
+	ufs_volumes_init();
 
 	/*
 	 * ufs_native=1: through this kernel's own driver instead, its own transfer list in the

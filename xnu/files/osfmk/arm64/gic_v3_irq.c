@@ -48,6 +48,7 @@
 #define GICD_IGROUPR(n)         (0x0080 + 4 * (n))
 #define GICD_ISENABLER(n)       (0x0100 + 4 * (n))
 #define GICD_ICENABLER(n)       (0x0180 + 4 * (n))
+#define GICD_ISPENDR(n)         (0x0200 + 4 * (n))
 #define GICD_ICPENDR(n)         (0x0280 + 4 * (n))
 #define GICD_ICACTIVER(n)       (0x0380 + 4 * (n))
 #define GICD_IPRIORITYR(n)      (0x0400 + (n))
@@ -284,6 +285,35 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	gic_distributor_settle();
 	gic_v3_spi_unmask(intid);
 	return KERN_SUCCESS;
+}
+
+/*
+ * Level-triggered lines that nobody takes as interrupts but somebody looks at (a device that sleeps may be touched
+ * only while its line is up): `count` of them from intid on, 32 at most. With `set_up` they are made ready first.
+ * Bit N of the answer: line intid + N is up now.
+ */
+uint32_t
+gic_v3_spi_look(uint32_t intid, uint32_t count, bool set_up)
+{
+	uint32_t up = 0;
+
+	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || count > 32 || intid + count > GIC_INTID_SPURIOUS_MIN) {
+		return 0;
+	}
+	for (uint32_t n = intid; set_up && n < intid + count; n++) {
+		gic_v3_spi_mask(n);
+		gic_write32(gicd_base + GICD_IGROUPR(n / 32), gic_read32(gicd_base + GICD_IGROUPR(n / 32)) | 1u << (n % 32));
+		gic_write32(gicd_base + GICD_IGRPMODR(n / 32), gic_read32(gicd_base + GICD_IGRPMODR(n / 32)) & ~(1u << (n % 32)));
+		gic_write32(gicd_base + GICD_ICFGR(n / 16), gic_read32(gicd_base + GICD_ICFGR(n / 16)) & ~(3u << (n % 16 * 2)));
+		gic_write32(gicd_base + GICD_ICPENDR(n / 32), 1u << (n % 32));
+	}
+	for (uint32_t n = intid, word = 0; n < intid + count; n++) {
+		if (n == intid || n % 32 == 0) {
+			word = gic_read32(gicd_base + GICD_ISPENDR(n / 32));
+		}
+		up |= (word >> (n % 32) & 1u) << (n - intid);
+	}
+	return up;
 }
 
 /* ... and gives it back: disabled, nothing pending, and no handler of it running when this returns. */

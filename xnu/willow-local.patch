@@ -57,3 +57,52 @@
  					/* 25095698 - task_disable_cpumon() should be reliable */
  					task_disable_cpumon(task);
  					return 0;
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -439,6 +439,8 @@
+ #pragma clang diagnostic pop
+ #endif
+ 
++extern bool willow_try_failed(void);
++
+ static void
+ arm64_platform_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far, platform_error_source_t source)
+ {
+@@ -449,6 +451,13 @@
+ 	(void)source;
+ 	cpu_data_t *cdp = getCpuDatap();
+ 
++	/* an access that may fail, on this core and waited for (bsd/dev/willow_wlan.c): its instruction is left behind */
++	if (willow_try_failed()) {
++		if (source == PLAT_ERR_SRC_SYNC) {
++			add_saved_state_pc(state, 4);
++		}
++		return;
++	}
+ 	if (PE_handle_platform_error(far)) {
+ 		return;
+ 	} else if (cdp->platform_error_handler != NULL) {
+@@ -671,6 +680,12 @@
+ 	}
+ #endif /* CONFIG_XNUPOST */
+ 
++	/* the same on the core with the precise aborts (Silver): 0x10, an external abort, is no platform error to XNU */
++	if (__improbable(class == ESR_EC_DABORT_EL1 && ISS_DA_FSC(ESR_ISS(esr)) == 0x10 && willow_try_failed())) {
++		add_saved_state_pc(state, 4);
++		return;
++	}
++
+ 	if (__improbable(is_platform_error(esr))) {
+ 		/*
+ 		 * Must gather error info in platform error handler before
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -62,7 +62,7 @@
+ 
+ extern vm_offset_t virtual_space_start;     /* Next available kernel VA */
+ 
+-#define IO_MAP_SIZE            (8ul << 20)
++#define IO_MAP_SIZE            (32ul << 20)     /* willow: 8 MB were full a minute after the start, and the next ml_io_map() a panic */
+ 
+ __startup_data static struct mach_vm_range io_range;
+ static SECURITY_READ_ONLY_LATE(vm_map_t) io_submap;

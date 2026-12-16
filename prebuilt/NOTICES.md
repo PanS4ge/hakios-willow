@@ -81,6 +81,63 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
+## ath10k (Linux, drivers/net/wireless/ath/ath10k)
+
+The kernel in `prebuilt/` of the `willow` branch has this driver in the place of ath11k. Built by `tools/mk-ath10k.sh` from
+Linux 7.0.14 with the changes in `wifi/lx/ath10k`, and `drivers/net/wireless/ath/regd.c`. License: ISC. The copyright lines of
+the files it is built from:
+
+```
+Copyright (c) 2004-2011 Atheros Communications Inc.
+Copyright (c) 2005-2011 Atheros Communications Inc.
+Copyright (c) 2007-2011 Atheros Communications Inc.
+Copyright (c) 2011-2012,2017 Qualcomm Atheros, Inc.
+Copyright (c) 2011-2012 Qualcomm Atheros, Inc.
+Copyright (c) 2011-2014,2016-2017 Qualcomm Atheros, Inc.
+Copyright (c) 2011-2014,2016 Qualcomm Atheros, Inc.
+Copyright (c) 2011-2015,2017 Qualcomm Atheros, Inc.
+Copyright (c) 2011-2016 Qualcomm Atheros, Inc.
+Copyright (c) 2011-2017 Qualcomm Atheros, Inc.
+Copyright (c) 2012 Qualcomm Atheros, Inc.
+Copyright (c) 2013-2015 Qualcomm Atheros, Inc.
+Copyright (c) 2013-2017 Qualcomm Atheros, Inc.
+Copyright (c) 2014-2015 Qualcomm Atheros, Inc.
+Copyright (c) 2014-2016 Qualcomm Atheros, Inc.
+Copyright (c) 2014,2017 Qualcomm Atheros, Inc.
+Copyright (c) 2014-2017 Qualcomm Atheros, Inc.
+Copyright (c) 2014 Qualcomm Atheros, Inc.
+Copyright (c) 2015-2016 Qualcomm Atheros, Inc.
+Copyright (c) 2015,2017 Qualcomm Atheros, Inc.
+Copyright (c) 2015-2017 Qualcomm Atheros, Inc.
+Copyright (c) 2015 Qualcomm Atheros, Inc.
+Copyright (c) 2015 The Linux Foundation. All rights reserved.
+Copyright (c) 2016-2017 Erik Stromdahl <erik.stromdahl@gmail.com>
+Copyright (c) 2016-2017 Qualcomm Atheros, Inc. All rights reserved.
+Copyright (c) 2016 Qualcomm Atheros, Inc. All rights reserved.
+Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
+Copyright (c) 2018 Sebastian Gottschall <s.gottschall@dd-wrt.com>
+Copyright (c) 2018 The Linux Foundation. All rights reserved.
+Copyright (c) 2018, The Linux Foundation. All rights reserved.
+Copyright (c) 2021, 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2022, 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+```
+
+```
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby
+granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
+AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+```
+
 ## FreeBSD LinuxKPI and kernel headers
 
 From FreeBSD 15.1-RELEASE (`src.txz`), patched with `wifi/lx/patches/`. BSD-2-Clause. FreeBSD's `COPYRIGHT`:

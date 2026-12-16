@@ -28,6 +28,7 @@
 !/wifi/
 !/willow/
 !/userland/
+!/store/
 !/ios165/
 !/build_root_apfs.py
 !/assemble_system.py

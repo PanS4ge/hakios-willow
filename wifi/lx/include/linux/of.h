@@ -44,6 +44,7 @@ struct of_device_id {
 const struct property *of_find_property(const struct device_node *np, const char *name, int *lenp);
 const void *of_get_property(const struct device_node *np, const char *name, int *lenp);
 int of_property_read_string(const struct device_node *np, const char *name, const char **out);
+int of_property_read_string_index(const struct device_node *np, const char *name, int index, const char **out);
 int of_property_read_u32_index(const struct device_node *np, const char *name, u32 index, u32 *out);
 bool of_device_is_compatible(const struct device_node *np, const char *compatible);
 bool of_machine_is_compatible(const char *compatible);

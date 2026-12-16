@@ -306,7 +306,7 @@ lx_link_transmit(mbuf_t packet, size_t length)
 }
 
 static struct redwood_net_link lx_link = {
-	.name = "the phone's radio (ath11k)",
+	.name = "the phone's radio",
 	.wireless = true,
 	.transmit = lx_link_transmit,
 };
@@ -351,7 +351,7 @@ void
 lx_os_net_link(int up)
 {
 	if (lx_link_attached) {
-		redwood_net_link_state(up != 0);
+		redwood_net_link_state(&lx_link, up != 0);
 	}
 }
 
@@ -359,7 +359,7 @@ void
 lx_os_net_input(const unsigned char *frame, unsigned long length)
 {
 	if (lx_link_attached && length <= REDWOOD_NET_FRAME_MAX) {
-		redwood_net_input(frame, length);
+		redwood_net_input(&lx_link, frame, length);
 	}
 }
 

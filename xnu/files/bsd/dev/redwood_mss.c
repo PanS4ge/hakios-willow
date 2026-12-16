@@ -288,6 +288,15 @@ smem_item(uint32_t item, uint32_t *size)
 	return 0;
 }
 
+/* The chip's serial number (adb's, too), from the boot loader's description of the chip; 0: not there. */
+uint32_t
+willow_serial_number(void)
+{
+	uint32_t size = 0, serial = 0, at = smem_item(137, &size);      /* SMEM_HW_SW_BUILD_ID: struct socinfo */
+
+	return at != 0 && size >= 100 && smem_peek(at + 96, &serial, sizeof(serial)) ? serial : 0;
+}
+
 struct smp2p {
 	uint32_t magic, version;
 	uint16_t local, remote, total, valid;
@@ -3300,7 +3309,9 @@ step_serve(void)
 
 /* ---- step 12: the Wi-Fi firmware's service (willow_wlan.c) ---------------------------------------------- */
 
-extern bool willow_wlan_start(uint32_t step, const struct redwood_qrtr_ops *qrtr);
+extern bool willow_wlan_start(uint32_t step, const struct redwood_qrtr_ops *qrtr, bool more);
+extern bool willow_wlan_driver(uint32_t step);
+extern bool willow_wlan_prepare(uint32_t steps);
 bool willow_modem_file(const char *name, uint8_t **bytes, uint32_t *size);
 bool willow_modem_give(const char *what, uint64_t phys, uint64_t size, const uint32_t *owners, unsigned count);
 
@@ -3367,7 +3378,15 @@ step_wlan(void)
 	if (wlfw_port == 0) {
 		return false;
 	}
-	return willow_wlan_start(step, &qrtr_ops);
+	return willow_wlan_start(step, &qrtr_ops, mss_step > step);
+}
+
+/* ---- steps 13 and 14: the radio's driver, Linux's ath10k (willow_wlan.c, redwood_lx.c, wifi/lx) ------------- */
+
+static bool
+step_driver(void)
+{
+	return willow_wlan_driver(step);
 }
 
 /* ---- the sequence ------------------------------------------------------------------------------ */
@@ -3376,8 +3395,13 @@ static void
 mss_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	static bool (*const steps[])(void) = { NULL, step_smem, step_partition, step_header, step_tz_header, step_image, step_items,
-		                               step_start, step_queues, step_link, step_qrtr, step_serve, step_wlan };
+		                               step_start, step_queues, step_link, step_qrtr, step_serve, step_wlan,
+		                               step_driver };
 
+	if (!willow_wlan_prepare(mss_step)) {
+		printf("mss: no memory for the radio in one piece: the driver is left out\n");
+		mss_step = 12;
+	}
 	IOSleep(2000);                          /* (the storage driver's page is up by then) */
 	for (step = 1; step <= mss_step && step < sizeof(steps) / sizeof(steps[0]); step++) {
 		if (!steps[step]()) {
@@ -3398,6 +3422,9 @@ redwood_mss_init(void)
 	if (!PE_parse_boot_arg_str("device", device, sizeof(device)) || strcmp(device, "willow") != 0 ||
 	    !PE_parse_boot_argn("mss_step", &mss_step, sizeof(mss_step)) || mss_step == 0) {
 		return;
+	}
+	if (mss_step >= 14) {
+		redwood_lx_net_early();         /* (iOS's Wi-Fi side looks for the radio's interface once, as it starts) */
 	}
 	if (kernel_thread_start(mss_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

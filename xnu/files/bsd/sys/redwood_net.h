@@ -31,6 +31,7 @@ struct redwood_net_link {
 	uint8_t         address[6];     /* the interface's Ethernet address */
 	bool            wireless;       /* the interface is told to be Wi-Fi (its "subfamily"), which is how the
 	                                 * network stack and configd tell a radio from a cable */
+	unsigned        unit;           /* the number in the interface's name: 0 is en0 (a radio's always), 1 en1 */
 	bool            up;             /* frames can pass from the start (else: wait for redwood_net_link_state()) */
 	/*
 	 * Send one frame: a chain of mbufs, `length` bytes in all, the Ethernet header first. The
@@ -47,12 +48,15 @@ struct redwood_net_link {
 	unsigned        (*poll)(void);
 };
 
-/* Make en0 on top of that link (the structure must stay). One link, once: false if there is one already. */
+/*
+ * Make the interface enN on top of that link (the structure must stay), N its unit: two at most, the phone's
+ * radio and its cable. False if that interface is there already.
+ */
 bool redwood_net_attach(const struct redwood_net_link *link);
 /* A frame has arrived. Copied; the buffer is the caller's again on return. */
-void redwood_net_input(const uint8_t *frame, size_t length);
+void redwood_net_input(const struct redwood_net_link *link, const uint8_t *frame, size_t length);
 /* Frames can pass now / can no longer pass. */
-void redwood_net_link_state(bool up);
+void redwood_net_link_state(const struct redwood_net_link *link, bool up);
 
 void redwood_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
 /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: redwood_apple80211.c */

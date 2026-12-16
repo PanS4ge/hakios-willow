@@ -358,6 +358,9 @@ redwood_wifi_option(const char *name)
 	if (PE_parse_boot_argn(name, &value, sizeof(value))) {
 		return value;
 	}
+	if (willow_wlan_option(name, &value)) {
+		return value;
+	}
 	for (unsigned i = 0; whole && i < sizeof(stands_for) / sizeof(stands_for[0]); i++) {
 		if (strcmp(name, stands_for[i].name) == 0) {
 			return stands_for[i].value;
@@ -3541,8 +3544,26 @@ static struct block apps_smmu = { "apps smmu", 0x15000000, 0x2000 };
 #define SMMU_IDR1               0x024           /* bit 31: 64K pages, [30:28] log2(pages)-1, [7:0] translation contexts */
 #define SMMU_SMR(n)             (0x800 + 4 * (n))       /* bit 31 valid, [30:16] mask, [14:0] stream */
 #define SMMU_S2CR(n)            (0xc00 + 4 * (n))       /* [17:16] 0 translate 1 bypass 2 fault, [7:0] context */
-#define RADIO_STREAM            0x1c00
-#define RADIO_STREAM_MASK       0x0001
+static uint32_t radio_stream = 0x1c00;
+#define RADIO_STREAM            radio_stream
+#define RADIO_STREAM_MASK       0x0001u
+static uint32_t apps_smmu_size = 0x100000;      /* dt: "reg" of apps-smmu */
+
+/*
+ * The Redmi Note 8T (SM6125): its icnss@C800000 has "iommus = <&apps_smmu 0x80 0x1>" and the same pool of
+ * addresses; its SMMU is the same kind of block, half the size. Nobody waits for a loader to note
+ * what is said: the steps that lead here are redwood_mss.c's.
+ */
+void
+redwood_wifi_is_willow(bool hush)
+{
+	quiet = hush;
+	apps_smmu.phys = 0x0c600000;
+	apps_smmu_size = 0x80000;
+	radio_stream = 0x80;
+	pause_ms = 0;
+	new_from = ~0u;
+}
 
 static void
 smmu_look(void)
@@ -3732,8 +3753,8 @@ radio_space_find(void)
 	}
 	radio_space.page = idr1 >> 31 ? 0x10000 : 0x1000;
 	radio_space.pages = 2u << (idr1 >> 28 & 7);
-	if (2 * radio_space.pages * radio_space.page != 0x100000) {    /* dt: "reg" of apps-smmu */
-		printf("wifi: %u: the SMMU says it has 2 x %u pages of %#x bytes, which is not the megabyte the device tree gives "
+	if (2 * radio_space.pages * radio_space.page != apps_smmu_size) {
+		printf("wifi: %u: the SMMU says it has 2 x %u pages of %#x bytes, which is not the size the device tree gives "
 		    "it: its contexts are not looked for\n", step, radio_space.pages, radio_space.page);
 		return false;
 	}
@@ -3888,7 +3909,7 @@ radio_map(uint64_t physical, uint64_t size, uint64_t attributes, unsigned long l
 	}
 	*address = RADIO_ADDRESSES + radio_space.next;
 	radio_space.next += size;
-	if (whole) {
+	if (whole || radio_stream == 0x80) {
 		radio_space.wanted = 2;
 	}
 	if (radio_space.wanted != 2) {
@@ -3987,8 +4008,12 @@ redwood_wifi_driver_file(const char *name, uint64_t *size)
 {
 	static const char *const files[][2] = { { "board.bin", "bd_m20gl.elf" }, { "regdb.bin", "regdb_xiaomi.bin" } };
 	const char *last = strrchr(name, '/');
+	const uint8_t *willows;
 
 	last = last == NULL ? name : last + 1;
+	if ((willows = willow_wlan_file(last, size)) != NULL) {
+		return willows;
+	}
 	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
 		if (strcmp(last, files[i][0]) == 0) {
 			return image_file(files[i][1], size);
@@ -4013,6 +4038,9 @@ redwood_wifi_radio_address(uint8_t *address)
 	bool good;
 
 	if (!PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) || text[0] == 0) {
+		if (willow_wlan_address(address)) {
+			return true;
+		}
 		printf("wifi: %u: the driver asks for the radio's address: none was given (wifi_mac)\n", step);
 		return false;
 	}

@@ -282,6 +282,7 @@ find_channel(struct peripheral *p, uint32_t channels)
 #define GPIO_REG_ENABLE         0x46            /* [7] */
 
 #define POLL_MS                 16
+extern int willow_display_is_dark(void);       /* redwood_battery.c */
 #define MINUTE_TICKS            (60 * 1000 / POLL_MS)
 
 static struct button {
@@ -548,7 +549,8 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		/* (half as often with the screen off: a key counts once two looks agree, so 64 ms of holding it then) */
+		delay_for_interval(willow_display_is_dark() ? 2 * POLL_MS : POLL_MS, NSEC_PER_MSEC);
 	}
 out:
 	if (steps < 5) {

@@ -10,3 +10,6 @@
 #undef WME_AC_VO
 #undef WME_NUM_AC
 #include <lx_more.h>
+#ifdef LX_ATH10K
+#include <lx_ath10k.h>			/* (include10k: tools/mk-ath10k.sh) */
+#endif

@@ -9,7 +9,7 @@ POCO X5 Pro. **Everything for willow is on this branch, `willow`.** The reposito
 (`common`, `main`, `mtk`, `opencore`, …) come from that upstream project, which this repository is a
 fork of. You do not need them.
 
-> This is a research project, not a daily driver: no Wi-Fi, no SIM, no sound, no camera. Installing it
+> This is a research project, not a daily driver: no SIM, no sound, one camera of five. Installing it
 > **replaces Android** on the phone. No files of Apple's iOS are in this repository: you download
 > iOS 16.5 yourself, from Apple's servers, with the scripts in `ios165/`.
 
@@ -22,7 +22,7 @@ fork of. You do not need them.
 | iOS 16.5 | ✅ | home screen, lock screen, Settings, Safari, the built-in apps |
 | CPU | ✅ | all 8 cores, the speed by load (OSM): up to Silver 1.8 GHz / Gold 2.0 GHz on a charger, 1.4 GHz on battery, down to 288 MHz with the screen off; the missing LSE atomics are emulated |
 | Storage | ✅ | eMMC, through the loader |
-| Apps and settings kept | ✅ | `/var` lives in RAM, is restored from flash at boot and saved every 10 minutes and at power-off |
+| Apps and settings kept | ✅ | `/var` and Sileo's `/var/jb` are HFS+ volumes on the flash (`tools/willow-disk.sh`); without them `/var` is in RAM and saved every 10 minutes |
 | Display | ✅ | 1080×2340, NT36672A, scale 2 by default |
 | Brightness, screen off | ✅ | KTD3137 backlight; the Control Center slider works |
 | Touchscreen, buttons | ✅ | Novatek NT36xxx; power, volume |
@@ -30,13 +30,16 @@ fork of. You do not need them.
 | Battery level, charging | ✅ | from the PMIC; the boot menu shows the charge and the real current, the loader has a charging screen |
 | Clock | ✅ | the PMIC's RTC |
 | Vibration | ✅ | PMI632 vibrator, driven by iOS's haptics |
-| USB networking | ✅ | CDC-NCM to a PC: a console (`tools/willow.py`) and internet through Windows' Internet Connection Sharing |
+| USB console | ✅ | CDC-NCM to a PC: `tools/willow.py` |
 | Sileo, TrollStore | ✅ | rootless Procursus under `/var/jb` |
-| Wi-Fi | ❌ | the modem and its Wi-Fi firmware run and say "ready"; the driver that scans and connects is not there yet ([below](#wi-fi-where-it-stands)) |
+| Wi-Fi | ✅ | WCN3990: networks and password in iOS's Settings, joins by itself after a restart. WPA2-PSK with AES only: no WPA3-only, no open networks ([below](#wi-fi)) |
+| Settings > HackiOS Willow | ✅ | performance profiles, battery details and history, logs of earlier starts, the USB switch |
+| Back camera, 8 Mpix (OV8856) | ⚠️ | live picture in iOS's own Camera app, 1632×1224 at 30 frames a second; **photos are not saved reliably yet**, Live Photo does not work ([docs/willowcam.md](docs/willowcam.md)) |
 | Bluetooth | ❌ | |
 | SIM, calls, mobile data | ❌ | the modem runs, nothing on our side talks to it |
+| Apps that need Metal or OpenGL ES | ❌ | games and everything made with Flutter stay blank or stop |
 | Sound | ❌ | iOS has its audio output; the speaker amplifier (MAX98927) answers; nothing plays yet |
-| Cameras | ❌ | being written: [docs/willowcam.md](docs/willowcam.md) |
+| The other cameras | ❌ | the 48 Mpix S5KGM1 and the 13 Mpix OV13855 are found, there is no driver for them; the front camera stays black |
 | Sensors, NFC, fingerprint | ❌ | |
 
 What is being worked on, and in what order: [docs/PLAN-willow-reszta.md](docs/PLAN-willow-reszta.md) (in Polish).
@@ -58,7 +61,7 @@ This takes an afternoon and some care. It was done on Windows; the commands belo
 
 ### What it overwrites
 
-`boot`, `system`, the files in `/cache/EFI`, and part of `userdata` (the saved `/var`, 8 GiB into it).
+`boot`, `system`, the files in `/cache/EFI`, and `userdata` from 8 GiB on (iOS's data).
 Android and its data are gone afterwards. To go back, flash a MIUI fastboot ROM with Xiaomi's flash tool.
 
 ### 1. Back up the phone's own partitions
@@ -97,7 +100,8 @@ cd ..
 
 ### 4. Take the phone's firmware
 
-Two pieces of the phone's own firmware are needed. They are not in this repository. In OrangeFox:
+Two pieces of the phone's own firmware are needed. They are not in this repository. (The Wi-Fi's the kernel reads
+from the phone's `modem` partition by itself.) In OrangeFox:
 
 ```bash
 adb shell mount /vendor
@@ -111,18 +115,27 @@ Shenchao/EBBG panel. Other phones may need `novatek_ts_tianma_fw.bin`: compare
 `adb shell cat /proc/nvt_fw_version` under Android with the files' versions. Without `fw-a610`
 the UI is drawn by the CPU (slower). Without the touch firmware there is no touch.
 
+For the camera, the sensor's register table is made from Linux's driver (GPL-2.0, so it is not in here). Without
+it the Camera app has no picture:
+
+```bash
+mkdir -p fw-camera
+curl -LO https://raw.githubusercontent.com/torvalds/linux/master/drivers/media/i2c/ov8856.c
+python tools/willow-camtable.py ov8856.c fw-camera/camera-ov8856.tab
+```
+
 ### 5. Build
 
 ```bash
-bash userland/build_static.sh init var_store rcon willow_scale     # the port's own programs (LLVM)
+bash userland/build_static.sh init var_store rcon willow_scale willow_boot   # the port's own programs (LLVM)
 python build_flash_system.py                                        # userland/system.apfs: iOS for `system`
 python build_root_apfs.py                                           # userland/root.apfs: the port's files
 cp prebuilt/loader.efi xnuloader/loader.efi                         # or build it: bash xnuloader/build.sh
-bash tools/willow-image.sh                                          # out/willow-ios-trinket.img for `boot`
+bash tools/willow-image.sh mss_step=14                              # out/willow-ios-trinket.img for `boot`
 ```
 
 The kernel comes ready-made in `prebuilt/` (`prebuilt/SHA256SUMS`). To build it yourself, see
-[Building](#building).
+[Building](#building). `mss_step=14` starts the modem for the Wi-Fi: leave it out for an image without Wi-Fi.
 
 ### 6. Flash
 
@@ -130,6 +143,7 @@ The phone in OrangeFox, on the cable:
 
 ```bash
 python -u tools/flash_system_chunks.py                              # `system`, about 3 minutes
+bash tools/willow-disk.sh                                           # two empty volumes for iOS's data in `userdata`
 adb shell "mount /cache; mkdir -p /cache/EFI/BOOT"
 adb push xnuloader/loader.efi /cache/EFI/BOOT/BOOTAA64.EFI
 adb push out/willow-ios-trinket.img /tmp/boot.img
@@ -141,39 +155,38 @@ adb reboot
 
 The menu appears: Volume +/− choose, Power confirms, and after 6 seconds it starts iOS by itself.
 The first start is slow (about 13 minutes): iOS indexes its apps. After that it takes about 30 seconds.
-Shut the phone down from iOS (hold Power, slide) so that `/var` is saved; it is also saved every 10 minutes.
+Shut the phone down from iOS (hold Power, slide), so that everything is written out.
+
+The volumes of `willow-disk.sh` are new: on the phone this was made on they were filled from an older installation's
+saved `/var`. **A first start on empty ones has not been tried.** If it does not come up, start without them:
+take `var_disk=1` out of `tools/willow-cmdline.txt` and make and flash the image again (`/var` is then in RAM, as before).
 
 ### Updating
 
-Once iOS runs and the cable is in, save `/var` first; then `tools/willow-cycle.sh` does a whole round: it
+Once iOS runs and the cable is in, `tools/willow-cycle.sh` does a whole round: it
 restarts into OrangeFox, keeps the last boot's log in `out/`, flashes `out/willow-ios-trinket.img`
 (`--loader`: the loader too), and starts iOS again:
 
 ```bash
-python tools/willow.py run /redwood/bin/var_store save
 bash tools/willow-cycle.sh --loader
 ```
 
 `tools/willow.py` is the USB console: `run CMD`, `push`, `pull`, `dmesg`, `screenshot`.
 
-## Wi-Fi: where it stands
+## Wi-Fi
 
 `bsd/dev/redwood_mss.c` starts the modem and serves it (QRTR, the service locator, RMTFS, TFTP, the service
 registry); the modem loads the Wi-Fi firmware (`wlanmdsp.mbn`) and starts it. `bsd/dev/willow_wlan.c` then
 has the conversation Android has with it (WLFW: its memory, the board file, calibration) until the firmware
-says **ready**. Boot argument: `mss_step=12`, off by default, because nothing uses the radio yet and the
-modem costs battery.
-
-Until 2026-12-16 the firmware stopped 1 ms after its start (`platform_main.c:platform_main_task:230`). The
-cause was ours: the two shared-memory items of SMP2P were swapped, so the firmware could not make its entry
-"wlan" there. Next: the driver itself, Linux's ath10k on the layer upstream made for ath11k (`wifi/lx`).
-Details: [docs/PLAN-willow-reszta.md](docs/PLAN-willow-reszta.md), point 7.
+says ready, and Linux's ath10k takes over, on the layer upstream made for ath11k (`wifi/lx`,
+`tools/mk-ath10k.sh`). `willowd` joins the known network after a start, because iOS's wifid does not do it here.
+Boot argument: `mss_step=14`. Details: [docs/PLAN-willow-reszta.md](docs/PLAN-willow-reszta.md), point 7.
 
 ## Building
 
 - **Kernel**: on Linux (a Debian VM was used), with upstream's toolchain (theos and the iPhoneOS 16.5
   SDK; see [docs/hackios-upstream-README.md](docs/hackios-upstream-README.md)):
-  `WIFI_ATH11K=0 ./xnu-build.sh -j8 -k`, then copy `mach.development.bcm2837` from `xnu-src/.../BUILD/obj/`
+  `tools/mk-ath10k.sh` (the Wi-Fi driver), then `./xnu-build.sh -j8 -k`, then copy `mach.development.bcm2837` from `xnu-src/.../BUILD/obj/`
   to `prebuilt/`. The port's kernel files are in `xnu/files/`.
 - **Loader**: on Windows, with LLVM: `PATH="/c/Program Files/LLVM/bin:$PATH" bash xnuloader/build.sh`.
   `python tools/render_menu.py out/menu` draws the menu to PNG files without a phone.
@@ -181,7 +194,9 @@ Details: [docs/PLAN-willow-reszta.md](docs/PLAN-willow-reszta.md), point 7.
   `userland/src/eagl.c`, both on Linux, into `gl-willow/`.
 - **The audio plug-in** (optional, it carries iOS's haptics to the vibrator): `userland/src/audio_plugin.c`,
   built as a bundle with the iOS SDK, into `audio-willow/RedwoodAudio`.
-- **Sileo** (optional): `tools/mk-jb.sh`.
+- **willow's programs for iOS** (the Settings page, `willowd`, the store's helper; ready-made in `prebuilt/userland`):
+  `WILLOW_BUILD_HOST=root@HOST bash tools/mk-willow-ios.sh`, on a Linux machine with theos.
+- **Sileo** (optional): `tools/mk-jb.sh`, then `tools/willow-jb.sh` in OrangeFox.
 
 The kernel's command line is in `tools/willow-cmdline.txt`. It may be at most 607 characters, the
 loader's own included, and `tools/willow-image.sh` checks that.
@@ -222,7 +237,7 @@ Inc. iOS, iPhone and Apple are trademarks of Apple Inc.
 ## Po polsku
 
 iOS 16.5 na Redmi Note 8T: startuje z pamięci telefonu, bez komputera. Działają: ekran, dotyk, przyciski,
-GPU, jasność, bateria, wibracje, Safari, Sileo i TrollStore, internet przez kabel USB. Nie działają:
-Wi-Fi, SIM, dźwięk, aparat. Instalacja **usuwa Androida**. Instrukcja jest wyżej, w części
+GPU, jasność, bateria, wibracje, Wi-Fi, Safari, Sileo i TrollStore. Tylny aparat 8 Mpix daje podgląd w systemowym
+Aparacie, ale zdjęcia jeszcze nie zapisują się pewnie. Nie działają: SIM, dźwięk, Bluetooth, pozostałe aparaty i gry. Instalacja **usuwa Androida**. Instrukcja jest wyżej, w części
 [Installing](#installing). Wszystko jest w gałęzi `willow`; pozostałe gałęzie pochodzą z projektu
 HackiOS, z którego to repozytorium jest forkiem.

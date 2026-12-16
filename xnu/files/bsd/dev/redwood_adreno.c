@@ -3301,6 +3301,8 @@ extern uint32_t a610_gpu_last(void);
 extern void a610_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 extern uint32_t a610_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 extern void a610_gpu_report(const char *why);
+extern bool a610_gpu_recover(void);
+extern uint32_t a610_gpu_stuck(void);
 extern void a610_gpu_stop(void);
 extern void a610_gpu_quiesce(void);
 
@@ -3427,6 +3429,55 @@ redwood_gpu_parameter(uint32_t which, uint64_t *value)
 }
 
 /*
+ * The last addresses given out and given back, for a fault's sake (redwood_gpu_whose()): is the address
+ * the core was refused just behind a buffer (something is drawn past its end), in one given back a moment
+ * ago (given back too early), or nowhere near any?
+ */
+#define GPU_HISTORY             512
+static struct {
+	uint64_t address, size, at;
+	bool freed;
+} gpu_history[GPU_HISTORY];
+static uint32_t gpu_history_count;
+
+static void
+gpu_noted(uint64_t address, uint64_t size, bool freed)
+{
+	typeof(gpu_history[0]) *note = &gpu_history[gpu_history_count++ % GPU_HISTORY];
+
+	note->address = address;
+	note->size = size;
+	note->at = mach_absolute_time();
+	note->freed = freed;
+}
+
+void redwood_gpu_whose(uint64_t address);
+void
+redwood_gpu_whose(uint64_t address)
+{
+	uint64_t now = mach_absolute_time(), ns;
+	uint32_t said = 0;
+
+	for (unsigned i = 0; i < gpu_free_count; i++) {
+		if (address >= gpu_free[i].start && address < gpu_free[i].start + gpu_free[i].size) {
+			printf("adreno: gpu:   nobody's addresses: %#llx bytes into %#llx-%#llx\n", address - gpu_free[i].start,
+			    gpu_free[i].start, gpu_free[i].start + gpu_free[i].size);
+		}
+	}
+	for (uint32_t n = 1; n <= GPU_HISTORY && n <= gpu_history_count && said < 6; n++) {
+		typeof(gpu_history[0]) *note = &gpu_history[(gpu_history_count - n) % GPU_HISTORY];
+
+		if (address >= note->address && address < note->address + note->size + 0x100000) {
+			absolutetime_to_nanoseconds(now - note->at, &ns);
+			printf("adreno: gpu:   a buffer of %#llx bytes at %#llx, %s %llu ms ago: the address is %#llx bytes into it%s\n",
+			    note->size, note->address, note->freed ? "GIVEN BACK" : "made", ns / NSEC_PER_MSEC, address - note->address,
+			    address - note->address >= note->size ? ", BEHIND ITS END" : "");
+			said++;
+		}
+	}
+}
+
+/*
  * Addresses for a buffer of so many bytes; 0: none left. The address is the buffer's from here
  * until redwood_gpu_address_free(): nothing moves a live buffer, which is what userspace is
  * promised when it asks MSM_INFO_GET_IOVA once and keeps the answer (as freedreno does).
@@ -3434,6 +3485,8 @@ redwood_gpu_parameter(uint32_t which, uint64_t *value)
 uint64_t
 redwood_gpu_address(uint64_t size)
 {
+	uint64_t bytes = size;
+
 	size = gpu_address_span(size);
 	for (unsigned i = 0; i < gpu_free_count; i++) {
 		if (gpu_free[i].size >= size) {
@@ -3446,6 +3499,7 @@ redwood_gpu_address(uint64_t size)
 			}
 			gpu_va_used += size;
 			gpu_va_live++;
+			gpu_noted(address, bytes, false);
 			return address;
 		}
 	}
@@ -3458,6 +3512,7 @@ redwood_gpu_address_free(uint64_t address, uint64_t size)
 {
 	unsigned at;
 
+	gpu_noted(address, size, true);
 	size = gpu_address_span(size);
 	gpu_va_used -= size;
 	gpu_va_live--;
@@ -3700,6 +3755,14 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
 	return gpu_fence;
 }
 
+/* For how many ms the core has finished nothing of what it has been given; -1: not known here (the redwood's). */
+int32_t redwood_gpu_stuck(void);
+int32_t
+redwood_gpu_stuck(void)
+{
+	return a610_kept ? (int32_t)a610_gpu_stuck() : -1;
+}
+
 /* A submission does not come back: what the 3D core and its SMMU context say. */
 void
 redwood_gpu_report(const char *why)
@@ -3784,6 +3847,9 @@ redwood_gpu_recover(void)
 {
 	uint32_t fence_status;
 
+	if (a610_kept) {
+		return a610_gpu_recover();
+	}
 	if (!gpu_kept || !gpu_recover) {
 		return false;
 	}

@@ -1,12 +1,12 @@
-Built 2026-12-16 from this tree (willow: kernel with the Wi-Fi firmware conversation, loader with the battery line in its menu; the willow UEFI and BootShim as flashed).
+Built 2026-12-16 from this tree (willow: kernel with Wi-Fi, ath10k built in, iOS's data on the flash, and the OV8856 camera; loader that darkens the charging screen; the willow UEFI and BootShim as flashed).
 
-9dc003edbd28c4a2dbb447521d9ca48a4abab1b4d73260dc01a59f719bee5e5c  prebuilt/mach.development.bcm2837
-630b765d5fd88e60b1d5e1e78c70b6ec124b8b9844d6859250df7409805b7021  prebuilt/loader.efi
+30f98c3d657790358ba132bb5eb66cd74c220960a25869638a0c478832bfe452  prebuilt/mach.development.bcm2837
+1b2715167fb7baa42edb0ce670228f5b141bc7bd154682d637fc7622bec7727f  prebuilt/loader.efi
 c25b95de00e4b2dffa5e1ede1810ff80e29b61f6cc39dc1ae2286620902acd20  prebuilt/uefi/BootShim.bin
+803d4206e371d03cdc75bb44f3544d7a42715ed14d0ccb582798319c08064baf  prebuilt/uefi/BootShim_willow.bin
 d1c0c4a33fb10cda3e034b09e082fdd8fd68465405c883143f21286972ac21ec  prebuilt/uefi/SILICIUM_UEFI.fd
+70841361e9c41d1c8856916bd790237de2ecfee7e9cde871b0ff48f78d96c00d  prebuilt/uefi/SILICIUM_UEFI_willow.fd
 55037fd1a6d6cd861add76c2083d5d4321373bf714acae3f6a40deb004c27d47  prebuilt/uefi/mkbootimg.py
 b5a2c96250612366ea272ffac6d9744aaf4b45aacd96aa7cfcb931ee3b558259  prebuilt/uefi/ramdisk
 ee93220116d7f59664edf41f43dfae69d036f26faa21e55f9e5ba3c1187f6cef  prebuilt/uefi/redwood.dtb
-803d4206e371d03cdc75bb44f3544d7a42715ed14d0ccb582798319c08064baf  prebuilt/uefi/BootShim_willow.bin
-70841361e9c41d1c8856916bd790237de2ecfee7e9cde871b0ff48f78d96c00d  prebuilt/uefi/SILICIUM_UEFI_willow.fd
 5b23385cba575c48a41c332d100557b3d62e29a604bed3619fb03aadd89effa2  prebuilt/uefi/willow_stock_trinket.dtb

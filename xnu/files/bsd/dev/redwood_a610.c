@@ -212,6 +212,7 @@ gdsc(const char *name, uint32_t offset)
  * Returns the speed set, or 0 (the core stays on the crystal).
  */
 extern bool redwood_rpm_level(const char *what, bool mx, uint32_t level);
+extern bool a610_kept;
 
 static const struct {
 	uint32_t mhz, level;
@@ -310,6 +311,39 @@ core_speed(uint32_t mhz)
 		return 0;
 	}
 	return mhz;
+}
+
+/*
+ * For the governor in redwood_osm.c: the core's clock at the PLL's rate over `divisor' (2 is what core_speed()
+ * set; 3, 4, 6 ...: two thirds of it, half, a third). The PLL is left running: only the clock source's divider
+ * changes, which the source does by itself between two ticks, as when core_speed() switched it. The speed in
+ * MHz, or 0 when the core is not in use or does not take it.
+ */
+uint32_t willow_gpu_divide(uint32_t divisor);
+volatile uint64_t willow_gpu_ticks;             /* 19.2 MHz ticks the core has worked, all in all (kept_times) */
+volatile uint64_t willow_gpu_asked;             /* mach_absolute_time() of the last submission */
+extern void willow_power_kick(void);            /* redwood_osm.c */
+
+uint32_t
+willow_gpu_divide(uint32_t divisor)
+{
+	uint32_t configuration;
+
+	if (!a610_kept || core_mhz == 0 || divisor < 2 || divisor > 16) {
+		return 0;
+	}
+	configuration = rd(gpucc + 0x1020);
+	if ((configuration & 0x1f) != 2 * divisor - 1) {
+		wr(gpucc + 0x1020, (configuration & ~0x1fu) | (2 * divisor - 1));
+		wr(gpucc + 0x101c, rd(gpucc + 0x101c) | RCG_UPDATE);
+		for (int i = 0; i < 500 && (rd(gpucc + 0x101c) & RCG_UPDATE); i++) {
+			delay_for_interval(10, NSEC_PER_USEC);
+		}
+		if (rd(gpucc + 0x101c) & RCG_UPDATE) {
+			return 0;
+		}
+	}
+	return 2 * core_mhz / divisor;
 }
 
 /*
@@ -458,7 +492,15 @@ put64(vm_offset_t reg, uint64_t value)
 #define SMMU_CB_TLBSYNC         0x7f0
 #define SMMU_CB_TLBSTATUS       0x7f4
 #define SMMU_CBAR_STAGE_1       (1u << 16 | 3u << 8 | 0xfu << 12)       /* stage 2 bypassed; our tables alone decide */
-#define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12)
+/*
+ * Bit 8 (HUPCF): after a request it has refused the SMMU goes on serving the others. Without it one
+ * stray write of one program's shader or render target stopped every request of the core from then on:
+ * the GPU "did not answer" and the picture stood still for good (seen: a game's first frame). Linux
+ * sets it for Adreno and for nothing else (qcom_adreno_smmu_write_sctlr, "to keep the GPU from
+ * hanging"); redwood_adreno.c has it as SMMU_SCTLR_SERVE_AFTER_FAULT.
+ */
+#define SMMU_SCTLR_SERVE_AFTER_FAULT (1u << 8)
+#define SMMU_SCTLR_ON           (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12 | SMMU_SCTLR_SERVE_AFTER_FAULT)
 #define SMMU_TCR_39_BITS        (25u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23)   /* 4K pages, cached walks, no TTBR1 */
 #define SMMU_TCR2               (1u | 1u << 4 | 7u << 15)       /* 36 bits of physical address, 16 of context tag */
 #define SMMU_MAIR0              0xf404ff44      /* Linux's: 0 uncached, 1 cached, 2 device */
@@ -1043,6 +1085,8 @@ zap_load(const uint8_t *header, uint32_t segments)
 #define KEPT_SUBMISSION_IBS     8
 
 bool a610_kept;
+int willow_gpu_hang;                    /* set (a sysctl in redwood_osm.c): the next submission never ends */
+#define CP_WAIT_REG_MEM         0x3c
 static struct {
 	uint32_t fence, count;
 	uint64_t address[KEPT_SUBMISSION_IBS];
@@ -1194,6 +1238,7 @@ kept_times(void)
 			}
 			kept_timed_by[by]++;
 			kept_ticks += ticks;
+			willow_gpu_ticks += ticks;
 			kept_timed_count++;
 		}
 	}
@@ -1211,11 +1256,41 @@ a610_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 	kept_timed_count = 0;
 }
 
+/*
+ * A request of the core's that the SMMU has refused since the last time (the core goes on: see
+ * SMMU_SCTLR_SERVE_AFTER_FAULT): where, in whose buffer or next to which, said for the first few.
+ */
+extern void redwood_gpu_whose(uint64_t address);
+
+uint32_t a610_gpu_stuck(void);
+
+static void
+kept_fault(void)
+{
+	vm_offset_t cb = smmu + 0x8000;
+	uint32_t status = rd(cb + SMMU_CB_FSR), syndrome;
+	static uint32_t faults;
+	uint64_t address;
+
+	if ((status & SMMU_FSR_ALL) == 0) {
+		return;
+	}
+	address = (uint64_t)rd(cb + SMMU_CB_FAR + 4) << 32 | rd(cb + SMMU_CB_FAR);
+	syndrome = rd(cb + SMMU_CB_FSYNR0);
+	wr(cb + SMMU_CB_FSR, SMMU_FSR_ALL);             /* so that the next one shows */
+	if (faults++ < 24 || faults % 1000 == 0) {
+		printf("a610: gpu: fault %u: the core was refused a %s at %#llx (status %#x, syndrome %#x), about submission %u "
+		    "of %u\n", faults, syndrome >> 4 & 1 ? "write" : "read", address, status, syndrome,
+		    *(volatile uint32_t *)(kept_scratch() + KEPT_FENCE_AT) + 1, kept_fence);
+		redwood_gpu_whose(address);
+	}
+}
+
 /* Command buffers for the core to run, in order: each an address and a count of words. 0: the ring stays full. */
 uint32_t
 a610_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
-	uint32_t wanted = 30 + 4 * count, room = 0;
+	uint32_t wanted = 40 + 4 * count, room = 0;
 	uint64_t fence_at = core_address + CORE_SCRATCH_OFFSET + KEPT_FENCE_AT;
 
 	for (int i = 0; i < 20000; i++) {
@@ -1228,11 +1303,27 @@ a610_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	if (room < wanted) {
 		return 0;
 	}
+	willow_gpu_asked = mach_absolute_time();
+	willow_power_kick();
 	kept_times();
+	kept_fault();
+	(void)a610_gpu_stuck();
 	if (++kept_fence == 0) {
 		kept_fence = 1;
 	}
 	kept_time(kept_fence, 0);
+	if (willow_gpu_hang != 0) {
+		/* a test of a610_gpu_recover() (kern.redwood.willow_gpu_hang=1): wait for a word that never comes */
+		willow_gpu_hang = 0;
+		printf("a610: gpu: submission %u is made never to end, as asked (willow_gpu_hang)\n", kept_fence);
+		ring_command(CP_WAIT_REG_MEM, 6);
+		ring(3 | 1u << 4);                      /* until equal; a word of memory */
+		ring((uint32_t)fence_at);
+		ring((uint32_t)(fence_at >> 32));
+		ring(~0u);
+		ring(~0u);
+		ring(16);
+	}
 	ring_command(CP_EVENT_WRITE, 1);
 	ring(EVENT_INVALIDATE_DEPTH);
 	ring_command(CP_EVENT_WRITE, 1);
@@ -1395,6 +1486,104 @@ a610_gpu_report(const char *why)
 }
 
 /*
+ * For how many ms the core has finished nothing although it has been given something; 0: it has nothing
+ * to do. Asked by whoever waits for the core, and before every submission (a core at rest has not stopped).
+ */
+uint32_t
+a610_gpu_stuck(void)
+{
+	static uint32_t seen;
+	static uint64_t moved;
+	volatile uint32_t *word = (volatile uint32_t *)(kept_scratch() + KEPT_FENCE_AT);
+	uint64_t now = mach_absolute_time(), ns;
+	uint32_t done;
+
+	to_memory((vm_offset_t)word, 4);
+	done = *word;
+	if (done == kept_fence || done != seen || moved == 0) {
+		seen = done;
+		moved = now;
+		return 0;
+	}
+	absolutetime_to_nanoseconds(now - moved, &ns);
+	return (uint32_t)(ns / NSEC_PER_MSEC);
+}
+
+/* Wait until these bits of a register are set: 10 ms at most. */
+static bool
+bits_come(uint32_t offset, uint32_t bits)
+{
+	for (int i = 0; i < 1000; i++) {
+		if ((rd(gpu + offset) & bits) == bits) {
+			return true;
+		}
+		delay_for_interval(10, NSEC_PER_USEC);
+	}
+	return false;
+}
+
+/*
+ * The core does not answer any more (a610_gpu_report() has said what it was at): started again, and what
+ * it had been given is given up, so that the programs go on. As Linux's a6xx_recover does for this part,
+ * which has no GMU: the command processor halted, the bus let finish (a6xx_bus_clear_pending_transactions),
+ * then the power of the core's own half off and on -- not the reset line, which Linux leaves alone on the
+ * A610 (a6xx_gpu_sw_reset: "11nm chips (e.g. ones with A610) have hw issues with the reset line"). Then the
+ * start as step 11 makes it. The SMMU is in the other half: our tables stay. At most 32 times in a run.
+ */
+static bool core_start(void);
+
+bool
+a610_gpu_recover(void)
+{
+	static uint32_t recoveries;
+	bool gx_halted, clients_halted, bus_halted;
+	uint32_t left = 0;
+
+	if (!a610_kept || recoveries >= 32) {
+		return false;
+	}
+	recoveries++;
+	kept_fault();
+	wr(gpu + CP_SQE_CNTL, 3);
+	wr(gpu + RBBM_GBIF_HALT, 1);
+	gx_halted = bits_come(0x0017 * 4, 1);
+	wr(gpu + GBIF_HALT, 1);                         /* no new requests of its clients, */
+	clients_halted = bits_come(0x3c46 * 4, 1);
+	wr(gpu + GBIF_HALT, 2);                         /* ... and none on the bus */
+	bus_halted = bits_come(0x3c46 * 4, 2);
+	wr(gpu + GBIF_HALT, 0);
+	printf("a610: gpu: the core is started again (time %u): its bus halted: %d %d %d\n", recoveries, gx_halted,
+	    clients_halted, bus_halted);
+
+	wr(gpucc + 0x1054, rd(gpucc + 0x1054) & ~CLOCK_ENABLE);
+	delay_for_interval(10, NSEC_PER_USEC);
+	wr(gpucc + 0x100c, rd(gpucc + 0x100c) | GDSC_SW_COLLAPSE);
+	while ((rd(gpucc + 0x100c) & GDSC_ON) && left < 1000) {
+		delay_for_interval(10, NSEC_PER_USEC);
+		left++;
+	}
+	printf("a610: gpu: the power of its own half %s (%#x) after %u us\n", rd(gpucc + 0x100c) & GDSC_ON ? "STAYS ON" : "is off",
+	    rd(gpucc + 0x100c), 10 * left);
+	delay_for_interval(1, NSEC_PER_MSEC);
+	if (!gdsc_on("GX", 0x100c) || !clock_on("gpu_cc_gx_gfx3d_clk", gpucc, 0x1054, true)) {
+		printf("a610: gpu: THE CORE'S POWER DOES NOT COME BACK: no GPU for the rest of this run\n");
+		return false;
+	}
+	ring_at = ring_sent = 0;
+	wr(gpu + CP_RB_WPTR, 0);
+	if (!core_start()) {
+		printf("a610: gpu: THE CORE DOES NOT TAKE COMMANDS AGAIN: no GPU for the rest of this run\n");
+		return false;
+	}
+	bzero((void *)kept_scratch(), 4096);
+	*(volatile uint32_t *)(kept_scratch() + KEPT_FENCE_AT) = kept_fence;
+	to_memory(kept_scratch(), 4096);
+	kept_timed = kept_fence;
+	printf("a610: gpu: THE CORE WORKS AGAIN; submissions up to %u are given up\n", kept_fence);
+	return true;
+}
+
+/*
  * The run ends (redwood_gpu_stop(), from RedwoodGPUStop()): what the core was given it finishes
  * (half a second at most); then its command processor is stopped and context 0 switched off, so
  * that nothing of the GPU reads this kernel's memory any more.
@@ -1544,6 +1733,106 @@ kept_start(bool good)
 }
 
 extern volatile int redwood_rpm_done;
+
+/*
+ * The 3D core's registers as Linux writes them for an A610, its command processor started, and the core
+ * out of secure mode: at the start (step 11), and again after its power has been taken away because it had
+ * stopped answering (a610_gpu_recover()).
+ */
+static bool
+core_start(void)
+{
+	static const uint32_t address_modes[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601,
+		                                  0x0e00, 0xae01, 0xb601, 0xf810 };
+
+	printf("a610: bus interface before: GBIF halt %#x (ack %#x), RBBM's halt %#x (ack %#x)\n", rd(gpu + GBIF_HALT),
+	    rd(gpu + GBIF_HALT_ACK), rd(gpu + RBBM_GBIF_HALT), rd(gpu + RBBM_GBIF_HALT_ACK));
+	wr(gpu + GBIF_HALT, 0);
+	(void)rd(gpu + GBIF_HALT);
+	wr(gpu + RBBM_GBIF_HALT, 0);
+	(void)rd(gpu + RBBM_GBIF_HALT);
+	printf("a610: bus interface after: GBIF halt %#x (ack %#x), RBBM's halt %#x (ack %#x)\n", rd(gpu + GBIF_HALT),
+	    rd(gpu + GBIF_HALT_ACK), rd(gpu + RBBM_GBIF_HALT), rd(gpu + RBBM_GBIF_HALT_ACK));
+	wr(gpu + RBBM_SECVID_TSB_CNTL, 0);
+	put64(gpu + RBBM_SECVID_TSB_TRUSTED_BASE, 0);
+	wr(gpu + RBBM_SECVID_TSB_TRUSTED_SIZE, 0);
+	for (unsigned i = 0; i < sizeof(address_modes) / sizeof(address_modes[0]); i++) {
+		wr(gpu + GPU_WORD(address_modes[i]), 1);        /* 64-bit addresses */
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		wr(gpu + GBIF_QSB_SIDE0 + 4 * i, 0x00071620);
+	}
+	wr(gpu + RBBM_GBIF_CLIENT_QOS_CNTL, 3);
+	wr(gpu + RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
+	put64(gpu + UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
+	put64(gpu + UCHE_TRAP_BASE, 0x0001fffffffff000ull);
+	put64(gpu + UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
+	put64(gpu + UCHE_GMEM_RANGE_MIN, 0x00100000);
+	put64(gpu + UCHE_GMEM_RANGE_MAX, 0x00100000 + GMEM_SIZE - 1);   /* the A610's GMEM */
+	wr(gpu + UCHE_FILTER_CNTL, 0x804);
+	wr(gpu + UCHE_CACHE_WAYS, 0x4);
+	/*
+	 * How compressed (UBWC) pictures are laid out: a6xx_set_ubwc_config with the A610's numbers
+	 * (a6xx_calc_ubwc_config: highest bank bit 13, min_acc_len 1, swizzle 7, no macrotiling) --
+	 * the same ones the GPU parameters tell Mesa, which lays its pictures out by them.
+	 */
+	wr(gpu + RB_NC_MODE_CNTL, 1u << 3 | 1);
+	wr(gpu + TPL1_NC_MODE_CNTL, 1u << 3 | 1);
+	wr(gpu + SP_NC_MODE_CNTL, 1u << 3 | 1);
+	wr(gpu + UCHE_MODE_CNTL, 1u << 23);
+	wr(gpu + RBBM_NC_MODE_CNTL, 0);
+	wr(gpu + CP_ROQ_THRESHOLDS_2, 0x00800060);                     /* the A610's */
+	wr(gpu + CP_ROQ_THRESHOLDS_1, 0x40201b16);
+	wr(gpu + CP_MEM_POOL_SIZE, 48);
+	wr(gpu + PC_DBG_ECO_CNTL, 0x00080000);
+	wr(gpu + CP_AHB_CNTL, 1);
+	wr(gpu + RBBM_PERFCTR_CNTL, 1);
+	wr(gpu + CP_PERFCTR_CP_SEL_0, PERF_CP_ALWAYS_COUNT);
+	wr(gpu + RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | 0x3ffff);    /* the A610's */
+	wr(gpu + UCHE_CLIENT_PF, 1u << 7 | 1);
+	put64(gpu + CP_SQE_INSTR_BASE, core_address + CORE_SQE_OFFSET);
+	put64(gpu + CP_RB_BASE, core_address);
+	wr(gpu + CP_RB_CNTL, CP_RB_CNTL_VALUE);
+	printf("a610: microcode at %#x:%#x, ring at %#x:%#x, ring control %#x, status %#x\n", rd(gpu + CP_SQE_INSTR_BASE + 4),
+	    rd(gpu + CP_SQE_INSTR_BASE), rd(gpu + CP_RB_BASE + 4), rd(gpu + CP_RB_BASE), rd(gpu + CP_RB_CNTL),
+	    rd(gpu + RBBM_STATUS));
+	smmu_faults("before");
+	printf("a610: next: start the command processor (CP_SQE_CNTL = 1)\n");
+	wr(gpu + CP_SQE_CNTL, 1);
+	delay_for_interval(20, NSEC_PER_MSEC);
+	printf("a610: alive after it; status %#x, interrupts %#x, command processor: fault %#x, interrupts %#x, "
+	    "protection %#x, ring read up to %u\n", rd(gpu + RBBM_STATUS), rd(gpu + RBBM_INT_0_STATUS), rd(gpu + CP_HW_FAULT),
+	    rd(gpu + CP_INTERRUPT_STATUS), rd(gpu + CP_PROTECT_STATUS), rd(gpu + CP_RB_RPTR));
+	smmu_faults("after the start");
+	ring_command(CP_ME_INIT, 8);            /* a6xx_cp_init */
+	ring(0x0000002f);
+	ring(0x00000003);                       /* several hardware contexts */
+	ring(0x20000000);                       /* error detection */
+	for (int i = 0; i < 5; i++) {
+		ring(0);
+	}
+	if (!ring_run("initialize its command processor")) {
+		smmu_faults("after initialize");
+		redwood_status(REDWOOD_STATUS_GPU, "FAILED 11: CP does not run (%#x)", rd(gpu + RBBM_STATUS));
+		return false;
+	}
+	printf("a610: THE 3D CORE TAKES COMMANDS\n");
+	redwood_status(REDWOOD_STATUS_GPU, "command processor RUNS");
+	if (zap_loaded) {
+		/* a6xx_hw_init, with the zap shader in: out of secure mode by packet */
+		printf("a610: RBBM_SECVID_TRUST_CNTL is %#x before CP_SET_SECURE_MODE 0\n", rd(gpu + RBBM_SECVID_TRUST_CNTL));
+		ring_command(CP_SET_SECURE_MODE, 1);
+		ring(0);
+		if (!ring_run("leave secure mode, the zap shader in (CP_SET_SECURE_MODE 0)")) {
+			smmu_faults("after CP_SET_SECURE_MODE");
+			redwood_status(REDWOOD_STATUS_GPU, "FAILED 11: CP_SET_SECURE_MODE 0 does not go through");
+			return false;
+		}
+		printf("a610: RBBM_SECVID_TRUST_CNTL is %#x after it%s\n", rd(gpu + RBBM_SECVID_TRUST_CNTL),
+		    rd(gpu + RBBM_SECVID_TRUST_CNTL) == 0 ? ": THE 3D CORE IS OUT OF SECURE MODE" : "");
+	}
+	return true;
+}
 
 static void
 a610_thread(void *parameter, __unused wait_result_t result)
@@ -1903,9 +2192,6 @@ step10:
 	printf("a610: step 11: the 3D core's registers as Linux writes them for an A610, then its command processor started\n");
 	redwood_status(REDWOOD_STATUS_GPU, "step 11: starting the command processor");
 	{
-		static const uint32_t address_modes[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601,
-			                                  0x0e00, 0xae01, 0xb601, 0xf810 };
-
 		/*
 		 * The bus interface out of halt, both of its halves (Linux's hw_init, a6xx_has_gbif): while it is
 		 * halted nothing of the core reaches memory, and a command processor waiting for its microcode
@@ -1963,93 +2249,10 @@ step10:
 			    (rd(smmu + 0x800) >> 31) && (rd(smmu + 0xc00) & 0x300ff) == cb ?
 			    "the GPU's stream to a context that does not translate" : "the SMMU did NOT take it", rd(smmu + 0x48));
 		}
-		printf("a610: bus interface before: GBIF halt %#x (ack %#x), RBBM's halt %#x (ack %#x)\n", rd(gpu + GBIF_HALT),
-		    rd(gpu + GBIF_HALT_ACK), rd(gpu + RBBM_GBIF_HALT), rd(gpu + RBBM_GBIF_HALT_ACK));
-		wr(gpu + GBIF_HALT, 0);
-		(void)rd(gpu + GBIF_HALT);
-		wr(gpu + RBBM_GBIF_HALT, 0);
-		(void)rd(gpu + RBBM_GBIF_HALT);
-		printf("a610: bus interface after: GBIF halt %#x (ack %#x), RBBM's halt %#x (ack %#x)\n", rd(gpu + GBIF_HALT),
-		    rd(gpu + GBIF_HALT_ACK), rd(gpu + RBBM_GBIF_HALT), rd(gpu + RBBM_GBIF_HALT_ACK));
-		wr(gpu + RBBM_SECVID_TSB_CNTL, 0);
-		put64(gpu + RBBM_SECVID_TSB_TRUSTED_BASE, 0);
-		wr(gpu + RBBM_SECVID_TSB_TRUSTED_SIZE, 0);
-		for (unsigned i = 0; i < sizeof(address_modes) / sizeof(address_modes[0]); i++) {
-			wr(gpu + GPU_WORD(address_modes[i]), 1);        /* 64-bit addresses */
-		}
-		for (unsigned i = 0; i < 4; i++) {
-			wr(gpu + GBIF_QSB_SIDE0 + 4 * i, 0x00071620);
-		}
-		wr(gpu + RBBM_GBIF_CLIENT_QOS_CNTL, 3);
-		wr(gpu + RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
-		put64(gpu + UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
-		put64(gpu + UCHE_TRAP_BASE, 0x0001fffffffff000ull);
-		put64(gpu + UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
-		put64(gpu + UCHE_GMEM_RANGE_MIN, 0x00100000);
-		put64(gpu + UCHE_GMEM_RANGE_MAX, 0x00100000 + GMEM_SIZE - 1);   /* the A610's GMEM */
-		wr(gpu + UCHE_FILTER_CNTL, 0x804);
-		wr(gpu + UCHE_CACHE_WAYS, 0x4);
-		/*
-		 * How compressed (UBWC) pictures are laid out: a6xx_set_ubwc_config with the A610's numbers
-		 * (a6xx_calc_ubwc_config: highest bank bit 13, min_acc_len 1, swizzle 7, no macrotiling) --
-		 * the same ones the GPU parameters tell Mesa, which lays its pictures out by them.
-		 */
-		wr(gpu + RB_NC_MODE_CNTL, 1u << 3 | 1);
-		wr(gpu + TPL1_NC_MODE_CNTL, 1u << 3 | 1);
-		wr(gpu + SP_NC_MODE_CNTL, 1u << 3 | 1);
-		wr(gpu + UCHE_MODE_CNTL, 1u << 23);
-		wr(gpu + RBBM_NC_MODE_CNTL, 0);
-		wr(gpu + CP_ROQ_THRESHOLDS_2, 0x00800060);                     /* the A610's */
-		wr(gpu + CP_ROQ_THRESHOLDS_1, 0x40201b16);
-		wr(gpu + CP_MEM_POOL_SIZE, 48);
-		wr(gpu + PC_DBG_ECO_CNTL, 0x00080000);
-		wr(gpu + CP_AHB_CNTL, 1);
-		wr(gpu + RBBM_PERFCTR_CNTL, 1);
-		wr(gpu + CP_PERFCTR_CP_SEL_0, PERF_CP_ALWAYS_COUNT);
-		wr(gpu + RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | 0x3ffff);    /* the A610's */
-		wr(gpu + UCHE_CLIENT_PF, 1u << 7 | 1);
-		put64(gpu + CP_SQE_INSTR_BASE, core_address + CORE_SQE_OFFSET);
-		put64(gpu + CP_RB_BASE, core_address);
-		wr(gpu + CP_RB_CNTL, CP_RB_CNTL_VALUE);
-		printf("a610: microcode at %#x:%#x, ring at %#x:%#x, ring control %#x, status %#x\n", rd(gpu + CP_SQE_INSTR_BASE + 4),
-		    rd(gpu + CP_SQE_INSTR_BASE), rd(gpu + CP_RB_BASE + 4), rd(gpu + CP_RB_BASE), rd(gpu + CP_RB_CNTL),
-		    rd(gpu + RBBM_STATUS));
-		smmu_faults("before");
-		printf("a610: next: start the command processor (CP_SQE_CNTL = 1)\n");
-		wr(gpu + CP_SQE_CNTL, 1);
-		delay_for_interval(20, NSEC_PER_MSEC);
-		printf("a610: alive after it; status %#x, interrupts %#x, command processor: fault %#x, interrupts %#x, "
-		    "protection %#x, ring read up to %u\n", rd(gpu + RBBM_STATUS), rd(gpu + RBBM_INT_0_STATUS), rd(gpu + CP_HW_FAULT),
-		    rd(gpu + CP_INTERRUPT_STATUS), rd(gpu + CP_PROTECT_STATUS), rd(gpu + CP_RB_RPTR));
-		smmu_faults("after the start");
-		ring_command(CP_ME_INIT, 8);            /* a6xx_cp_init */
-		ring(0x0000002f);
-		ring(0x00000003);                       /* several hardware contexts */
-		ring(0x20000000);                       /* error detection */
-		for (int i = 0; i < 5; i++) {
-			ring(0);
-		}
-		if (!ring_run("initialize its command processor")) {
-			smmu_faults("after initialize");
-			redwood_status(REDWOOD_STATUS_GPU, "FAILED 11: CP does not run (%#x)", rd(gpu + RBBM_STATUS));
+		if (!core_start()) {
 			goto out;
 		}
-		printf("a610: THE 3D CORE TAKES COMMANDS\n");
-		redwood_status(REDWOOD_STATUS_GPU, "command processor RUNS");
 		core_speed_measured();
-		if (zap_loaded) {
-			/* a6xx_hw_init, with the zap shader in: out of secure mode by packet */
-			printf("a610: RBBM_SECVID_TRUST_CNTL is %#x before CP_SET_SECURE_MODE 0\n", rd(gpu + RBBM_SECVID_TRUST_CNTL));
-			ring_command(CP_SET_SECURE_MODE, 1);
-			ring(0);
-			if (!ring_run("leave secure mode, the zap shader in (CP_SET_SECURE_MODE 0)")) {
-				smmu_faults("after CP_SET_SECURE_MODE");
-				redwood_status(REDWOOD_STATUS_GPU, "FAILED 11: CP_SET_SECURE_MODE 0 does not go through");
-				goto out;
-			}
-			printf("a610: RBBM_SECVID_TRUST_CNTL is %#x after it%s\n", rd(gpu + RBBM_SECVID_TRUST_CNTL),
-			    rd(gpu + RBBM_SECVID_TRUST_CNTL) == 0 ? ": THE 3D CORE IS OUT OF SECURE MODE" : "");
-		}
 	}
 	if (steps < 12) {
 		goto out;

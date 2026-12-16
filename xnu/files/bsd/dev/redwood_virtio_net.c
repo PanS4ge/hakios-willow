@@ -18,6 +18,8 @@
 #include <pexpert/pexpert.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/redwood_net.h>
+
+static struct redwood_net_link virtio_link;
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 
@@ -206,7 +208,7 @@ virtio_poll(void)
 
 		q->seen++;
 		if (length > sizeof(struct virtio_net_header) && length <= BUFFER_SIZE) {
-			redwood_net_input(q->buffers + (size_t)id * BUFFER_SIZE + sizeof(struct virtio_net_header),
+			redwood_net_input(&virtio_link, q->buffers + (size_t)id * BUFFER_SIZE + sizeof(struct virtio_net_header),
 			    length - sizeof(struct virtio_net_header));
 		}
 		/* give the buffer back */

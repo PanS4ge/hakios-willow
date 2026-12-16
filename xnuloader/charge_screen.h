@@ -7,30 +7,31 @@
  *
  *   power key held 1.5 s     on into the boot menu and iOS, as a start by the power key would
  *   charger unplugged (2 s)  the phone powers off again
- *   30 s without a key       the panel goes dark (the backlight's PWM off, and black); the power
- *                            key lights it again
+ *   8 s without a key        the panel goes dark (the backlight's chip off, and black); a click of the power
+ *                            key does the same at once, and another lights it again
  *
  * Why the phone came on: the PM6125's power-on block (slave 0, 0x800; Linux's qpnp-power-on.c),
- * PON_REASON1 at 0x08 -- bit 0 hard reset, 1 SMPL, 2 RTC alarm, 3 DC charger, 4 USB charger,
- * 5 PON1 (the other PMIC), 6 cable power, 7 power key -- and WARM_RESET_REASON1 at 0x0A, not 0 when
- * this is a restart rather than a start from off. The PMI632 (slave 2), which has the charger, has
+ * PON_REASON1 -- bit 0 hard reset, 1 SMPL, 2 RTC alarm, 3 DC charger, 4 USB charger,
+ * 5 PON1 (the other PMIC), 6 cable power, 7 power key -- and WARM_RESET_REASON1, not 0 when
+ * this is a restart rather than a start from off. A block of the second generation (subtype 4 or 5,
+ * both PMICs here) has them at 0xC0 and 0xC2, not at 0x08 and 0x0A: those were read until 2026-12-16
+ * and said "3" at every start, so the charging screen never came. The PMI632 (slave 2), which has the charger, has
  * a power-on block of its own at 0x800 too, read for the log. A start counts as the charger's when
  * it is a cold one, a charger (or the other PMIC, if the PMI632 says charger) is among its reasons,
  * and the power key, a reset, SMPL and the RTC are not. Boot-arg charge_screen=0: never.
  *
  * Is the charger there: the PMI632's USBIN block (0x1300; Linux's qpnp-smb5, the device tree's
  * qcom,usb@1300), its interrupts' real-time status at 0x10, bit 4 "usbin-plugin". The power key:
- * the PM6125's PON_RT_STS (0x10), bit 0 KPDPWR_N. The backlight: the panel's PWM is the PM6125's
- * LPG on slave 1 (qcom,pwms@b300 of pm6125@1; Linux's pwm-qti-lpg.c), ENABLE_CONTROL at 0x46, bit 7
- * its output -- written only when the arbiter says that channel is ours, and put back as it was
- * found before anything goes on. Everything else here is read only.
+ * the PM6125's PON_RT_STS (0x10), bit 0 KPDPWR_N. The backlight: a chip of its own on I2C
+ * (see "the panel's backlight" below), put back as it was found before anything goes on. Everything else here is
+ * read only.
  */
 #ifndef CHARGE_SCREEN_H
 #define CHARGE_SCREEN_H
 
-#define PON_REASON1               0x08
-#define PON_WARM_RESET_REASON1    0x0A
-#define PON_POFF_REASON1          0x0C
+#define PON_REASON1(gen2)         ((gen2) ? 0xC0 : 0x08)
+#define PON_WARM_RESET_REASON1(gen2) ((gen2) ? 0xC2 : 0x0A)
+#define PON_POFF_REASON1(gen2)    ((gen2) ? 0xC5 : 0x0C)
 #define PON_RT_STS                0x10
 #define PON_ON_HARD_RESET         0x01
 #define PON_ON_SMPL               0x02
@@ -46,9 +47,17 @@
 #define PMI632_USBIN              0x213
 #define USBIN_INT_RT_STS          0x10
 #define USBIN_RT_PLUGIN           0x10
-#define BACKLIGHT_LPG             0x1b3
-#define LPG_ENABLE_CONTROL        0x46
-#define LPG_OUTPUT_EN             0x80
+/* the backlight's chip, a KTD3137, on the pins 4 and 5 by hand (as xnu/files/bsd/dev/redwood_battery.c reaches it) */
+#define KTD_TLMM                  0x00500000ull   /* the west tile */
+#define KTD_SDA                   4
+#define KTD_SCL                   5
+#define KTD_ADDRESS               0x36
+#define KTD_ID                    0x18
+#define KTD_REG_ID                0x00
+#define KTD_REG_MODE              0x02
+#define KTD_REG_LEVEL_LOW         0x04            /* brightness [2:0] */
+#define KTD_REG_LEVEL_HIGH        0x05            /* [10:3]; its write latches both */
+#define KTD_MODE_OFF              0x98
 
 #define CHARGE_BG                 0xFF000000u
 #define CHARGE_OUTLINE            0xFFD1D1D6u
@@ -68,42 +77,9 @@
 #define CHARGE_HOLD_Y             2180
 #define CHARGE_HOLD_W             520
 #define CHARGE_HOLD_MS            1500
-#define CHARGE_DARK_MS            30000
+#define CHARGE_DARK_MS            8000          /* the panel goes dark by itself after that long */
+#define CHARGE_CLICK_MS           700           /* the power key let go sooner: a click, which hides the battery or shows it */
 #define CHARGE_UNPLUGGED_MS       2000
-
-/* Peripheral `ppid`'s own channel (writes), when the arbiter says it is this system's; 0 if not. */
-static uint64_t
-spmi_writer(uint32_t ppid)
-{
-	uint32_t version = mmio_rd(SPMI_CORE), channels;
-
-	if (version < 0x50000000u || version >= 0x70000000u) {
-		return 0;
-	}
-	channels = mmio_rd(SPMI_CORE + 0x004) & 0x7ff;
-	if (channels > 512) {
-		channels = 512;
-	}
-	for (uint32_t n = 0; n < channels; n++) {
-		uint32_t map = mmio_rd(SPMI_CORE + 0x900 + 4 * n);
-
-		if (map != 0 && ((map >> 8) & 0xfff) == ppid && (mmio_rd(SPMI_CNFG + 0x700 + 4 * n) & 7) == 0) {
-			return SPMI_CHNLS + 0x10000ULL * n;
-		}
-	}
-	return 0;
-}
-
-/* Write one register and read it back: 1 when it holds the value. */
-static int
-spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value)
-{
-	uint64_t writer = spmi_writer(ppid);
-	uint8_t back = 0;
-
-	return writer != 0 && spmi_transfer(writer, SPMI_OP_WRITE | (uint32_t)reg << 4, value, NULL) == NULL &&
-	       spmi_read8(ppid, reg, &back) && back == value;
-}
 
 /* `word` alone among the command line's words. */
 static int
@@ -126,22 +102,27 @@ charge_cmdline_has(const char *cmdline, const char *word)
 static int
 charge_started_by_charger(const char *cmdline)
 {
-	uint8_t on = 0, warm = 0, off = 0, on2 = 0, warm2 = 0, usb = 0;
-	int read, charger;
+	uint8_t on = 0, warm = 0, off = 0, on2 = 0, warm2 = 0, usb = 0, subtype = 0, subtype2 = 0;
+	int read, charger, gen2, gen2_2;
 
 	if (PLAT != &platform_willow) {
 		return 0;
 	}
-	read = spmi_read8(PON_PERIPHERAL, PON_REASON1, &on) && spmi_read8(PON_PERIPHERAL, PON_WARM_RESET_REASON1, &warm);
-	spmi_read8(PON_PERIPHERAL, PON_POFF_REASON1, &off);
-	spmi_read8(PMI632_PON, PON_REASON1, &on2);
-	spmi_read8(PMI632_PON, PON_WARM_RESET_REASON1, &warm2);
+	read = spmi_read8(PON_PERIPHERAL, PON_SUBTYPE, &subtype);
+	spmi_read8(PMI632_PON, PON_SUBTYPE, &subtype2);
+	gen2 = subtype == 4 || subtype == 5;
+	gen2_2 = subtype2 == 4 || subtype2 == 5;
+	read = read && spmi_read8(PON_PERIPHERAL, PON_REASON1(gen2), &on) &&
+	    spmi_read8(PON_PERIPHERAL, PON_WARM_RESET_REASON1(gen2), &warm);
+	spmi_read8(PON_PERIPHERAL, PON_POFF_REASON1(gen2), &off);
+	spmi_read8(PMI632_PON, PON_REASON1(gen2_2), &on2);
+	spmi_read8(PMI632_PON, PON_WARM_RESET_REASON1(gen2_2), &warm2);
 	spmi_read8(PMI632_USBIN, USBIN_INT_RT_STS, &usb);
 	charger = read && warm == 0 &&
 	    ((on & PON_ON_CHARGER) != 0 || ((on & PON_ON_PON1) != 0 && (on2 & PON_ON_CHARGER) != 0)) &&
 	    (on & (PON_ON_KPD | PON_ON_HARD_RESET | PON_ON_SMPL | PON_ON_RTC)) == 0;
-	print("power on: PM6125 reason %x, warm reset %x, last off %x; PMI632 reason %x, warm reset %x; USB in %x "
-	    "(status %x): %s\n", (uint64_t)on, (uint64_t)warm, (uint64_t)off, (uint64_t)on2, (uint64_t)warm2,
+	print("power on: PM6125 (subtype %x) reason %x, warm reset %x, last off %x; PMI632 (%x) reason %x, warm reset %x; USB in %x "
+	    "(status %x): %s\n", (uint64_t)subtype, (uint64_t)on, (uint64_t)warm, (uint64_t)off, (uint64_t)subtype2, (uint64_t)on2, (uint64_t)warm2,
 	    (uint64_t)((usb & USBIN_RT_PLUGIN) != 0), (uint64_t)usb,
 	    !read ? "not read, a start as any other" :
 	    !charger ? "a start as any other" :
@@ -258,46 +239,197 @@ charge_paint_hold(int permille)
 	charge_flush_rows(CHARGE_HOLD_Y - 10, 30);
 }
 
-/* The panel's backlight: on 1 as it was found, on 0 its PWM output off. 1 when that took. */
-static int charge_backlight_found = -1;
+/*
+ * ---- the panel's backlight ----
+ *
+ * A KTD3137 on I2C. Its PWM input (the PM6125's LPG) is not in use under this UEFI: switching that off, as was
+ * done here until 2026-12-16, changed nothing and the black panel went on glowing. So the chip itself is told, over its
+ * own two pins, taken for a transfer and given back as found. Its brightness 0 and its mode off, both kept for later.
+ */
+static uint64_t
+ktd_cfg_at(unsigned pin)
+{
+	return KTD_TLMM + 0x1000 * pin;
+}
+
+static void
+ktd_wait(void)
+{
+	uint64_t until = READ_SYSREG(CNTVCT_EL0) + READ_SYSREG(CNTFRQ_EL0) / 200000;    /* 5 us: 100 kHz at most */
+
+	while (READ_SYSREG(CNTVCT_EL0) < until) {
+	}
+}
+
+static void
+ktd_line(unsigned pin, int high)
+{
+	mmio_wr(ktd_cfg_at(pin) + 4, 0);
+	mmio_wr(ktd_cfg_at(pin), 3u | (high ? 0 : 1u << 9));    /* pulled up; low by driving it */
+}
 
 static int
-charge_backlight(int on)
+ktd_level(unsigned pin)
 {
-	uint8_t value = 0;
+	return mmio_rd(ktd_cfg_at(pin) + 4) & 1;
+}
 
-	if (charge_backlight_found < 0) {
-		if (!spmi_read8(BACKLIGHT_LPG, LPG_ENABLE_CONTROL, &value)) {
-			charge_backlight_found = 0x100;         /* not readable: never written */
-			print("charging: the backlight's PWM cannot be read: the panel is only made black\n");
-		} else {
-			charge_backlight_found = value;
-			print("charging: the backlight's PWM: enable control %x\n", (uint64_t)value);
+static void
+ktd_start(void)
+{
+	ktd_line(KTD_SDA, 1);
+	ktd_line(KTD_SCL, 1);
+	ktd_wait();
+	ktd_line(KTD_SDA, 0);
+	ktd_wait();
+	ktd_line(KTD_SCL, 0);
+	ktd_wait();
+}
+
+static int
+ktd_bit(int out)
+{
+	int in;
+
+	ktd_line(KTD_SDA, out);
+	ktd_wait();
+	ktd_line(KTD_SCL, 1);
+	for (int i = 0; !ktd_level(KTD_SCL) && i < 100; i++) {
+		ktd_wait();
+	}
+	ktd_wait();
+	in = ktd_level(KTD_SDA);
+	ktd_line(KTD_SCL, 0);
+	return in;
+}
+
+static int
+ktd_byte_out(uint8_t byte)
+{
+	for (int bit = 7; bit >= 0; bit--) {
+		ktd_bit((byte >> bit) & 1);
+	}
+	return !ktd_bit(1);
+}
+
+/* One register written (value 0 to 255) or read (value -1): what was read, or the value written; -1: no answer. */
+static int
+ktd_register(uint8_t reg, int value)
+{
+	uint32_t cfg[2] = { mmio_rd(ktd_cfg_at(KTD_SDA)), mmio_rd(ktd_cfg_at(KTD_SCL)) };
+	uint32_t io[2] = { mmio_rd(ktd_cfg_at(KTD_SDA) + 4), mmio_rd(ktd_cfg_at(KTD_SCL) + 4) };
+	int answer = -1;
+
+	ktd_line(KTD_SDA, 1);
+	ktd_line(KTD_SCL, 1);
+	ktd_wait();
+	if (ktd_level(KTD_SDA) && ktd_level(KTD_SCL)) {
+		ktd_start();
+		if (ktd_byte_out(KTD_ADDRESS << 1) && ktd_byte_out(reg)) {
+			if (value >= 0) {
+				answer = ktd_byte_out((uint8_t)value) ? value : -1;
+			} else {
+				ktd_start();
+				if (ktd_byte_out(KTD_ADDRESS << 1 | 1)) {
+					answer = 0;
+					for (int bit = 7; bit >= 0; bit--) {
+						answer = answer << 1 | ktd_bit(1);
+					}
+					ktd_bit(1);
+				}
+			}
 		}
+		ktd_line(KTD_SDA, 0);
+		ktd_wait();
+		ktd_line(KTD_SCL, 1);
+		ktd_wait();
+		ktd_line(KTD_SDA, 1);
+		ktd_wait();
 	}
-	if (charge_backlight_found > 0xff || !(charge_backlight_found & LPG_OUTPUT_EN)) {
-		return 0;
-	}
-	value = on ? (uint8_t)charge_backlight_found : (uint8_t)(charge_backlight_found & ~LPG_OUTPUT_EN);
-	if (!spmi_write8(BACKLIGHT_LPG, LPG_ENABLE_CONTROL, value)) {
-		print("charging: the backlight's PWM %s: not written (or not read back)\n", on ? "on" : "off");
-		return 0;
+	mmio_wr(ktd_cfg_at(KTD_SDA) + 4, io[0] & 2);
+	mmio_wr(ktd_cfg_at(KTD_SCL) + 4, io[1] & 2);
+	mmio_wr(ktd_cfg_at(KTD_SDA), cfg[0]);
+	mmio_wr(ktd_cfg_at(KTD_SCL), cfg[1]);
+	return answer;
+}
+
+/* Whether the firmware's page tables have the two pins' registers, as a device (asked of the processor: AT, PAR_EL1). */
+static int
+ktd_reachable(void)
+{
+	for (unsigned pin = KTD_SDA; pin <= KTD_SCL; pin++) {
+		uint64_t daif = READ_SYSREG(DAIF), par;
+
+		__asm__ volatile ("msr DAIFSet, #2\n  at s1e1w, %0\n  isb" :: "r" (ktd_cfg_at(pin)));
+		par = READ_SYSREG(PAR_EL1);
+		__asm__ volatile ("msr DAIF, %0" :: "r" (daif));
+		if ((par & 1) || ((par >> 56) & 0xf0) != 0 || (par & 0xfffffff000ull) != ktd_cfg_at(pin)) {
+			print("charging: the pin %u's registers cannot be reached (PAR %x): the panel is only made black\n",
+			    (uint64_t)pin, par);
+			return 0;
+		}
 	}
 	return 1;
 }
 
-/* Shows the battery until the power key is held (returns: on into the boot menu) or the charger goes (powers off). */
+/* The backlight: on 1 as it was found, on 0 dark. 1 when that took. */
+static int
+charge_backlight(int on)
+{
+	static int there = -1, dark, mode, low, high;
+	int took;
+
+	if (there < 0) {
+		int id = ktd_reachable() ? ktd_register(KTD_REG_ID, -1) : -1;
+
+		there = id == KTD_ID;
+		print("charging: the backlight's chip: id %x%s\n", (uint64_t)(uint32_t)id, there ? "" : ": not the KTD3137: never written");
+	}
+	if (!there || dark == !on) {
+		return there;
+	}
+	if (!on) {
+		mode = ktd_register(KTD_REG_MODE, -1);
+		low = ktd_register(KTD_REG_LEVEL_LOW, -1);
+		high = ktd_register(KTD_REG_LEVEL_HIGH, -1);
+		if (mode < 0 || low < 0 || high < 0) {
+			print("charging: the backlight's chip does not say how it is set: left on\n");
+			return 0;
+		}
+		took = ktd_register(KTD_REG_LEVEL_LOW, 0) == 0 && ktd_register(KTD_REG_LEVEL_HIGH, 0) == 0;
+		took = ktd_register(KTD_REG_MODE, KTD_MODE_OFF) >= 0 && took;
+		dark = 1;
+		return took && ktd_register(KTD_REG_LEVEL_HIGH, -1) == 0;
+	}
+	for (int i = 0; i < 3; i++) {                   /* (a light that stays off would look like a dead phone) */
+		took = ktd_register(KTD_REG_MODE, mode) >= 0;
+		took = ktd_register(KTD_REG_LEVEL_LOW, low) >= 0 && took;
+		took = ktd_register(KTD_REG_LEVEL_HIGH, high) >= 0 && took;
+		if (took && ktd_register(KTD_REG_LEVEL_HIGH, -1) == high) {
+			break;
+		}
+	}
+	dark = 0;
+	return took;
+}
+
+/*
+ * Shows the battery until the power key is held (returns: on into the boot menu) or the charger goes (powers off). The
+ * panel goes dark after CHARGE_DARK_MS or a click of the power key, and another click lights it.
+ */
 static void
 charge_screen(void)
 {
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), ms_ticks = freq / 1000, now = READ_SYSREG(CNTVCT_EL0);
 	uint64_t lit_at = now, held_since = 0, unplugged_since = 0, drawn_at = 0;
-	struct qg_reading qg = { 0, 0, -1 };
-	int have = 0, lit = 1, phase = 0, said_dark = 0, hold_drawn = 0;
+	struct qg_reading qg = { 0, 0, -1, -1, 0 };
+	int have = 0, lit = 1, phase = 0, said_dark = 0, hold_drawn = 0, lit_before_key = 1, hide = 0, quiet = screen_quiet;
 
 	if (ms_ticks == 0) {
 		ms_ticks = 1;
 	}
+	/* (what is said here goes into the log only: two lines of it stood on the black screen, 2026-12-16) */
+	screen_quiet = 1;
 	have = qg_poll(&qg);
 	charge_paint_all(have ? qg.soc_percent : -1, &qg, have, 0);
 	flush_log();
@@ -313,6 +445,9 @@ charge_screen(void)
 
 		if (key) {
 			lit_at = now;
+			if (held_since == 0) {
+				lit_before_key = lit;
+			}
 			if (!lit) {
 				charge_backlight(1);
 				lit = 1;
@@ -331,9 +466,11 @@ charge_screen(void)
 				charge_backlight(1);
 				menu_paint_message(TR("Starting…", "Uruchamianie…"));
 				BS->stall(600000);
+				screen_quiet = quiet;
 				return;
 			}
 		} else {
+			hide = held_since != 0 && lit && lit_before_key && (now - held_since) / ms_ticks < CHARGE_CLICK_MS;
 			held_since = 0;
 			if (hold_drawn) {
 				charge_paint_hold(0);
@@ -355,7 +492,7 @@ charge_screen(void)
 			unplugged_since = 0;
 		}
 
-		if (lit && (now - lit_at) / ms_ticks >= CHARGE_DARK_MS) {
+		if (lit && (hide || (now - lit_at) / ms_ticks >= CHARGE_DARK_MS)) {
 			int took = charge_backlight(0);
 
 			ui_fill(0, 0, (int)SCREEN.width, (int)SCREEN.height, CHARGE_BG);
