@@ -248,6 +248,11 @@ Pierwotne notatki:
 
 ## 7. Wi-Fi i Bluetooth
 
+**Kolejność ustalona z użytkownikiem 16.12:** najpierw Wi-Fi do końca (SSID i hasło w Ustawieniach, żeby
+dało się instalować aplikacje), **zaraz potem wracają kamery** (`docs/willowcam.md`, krok 1). Źródła do W3
+(linux-7.0.14.tar.xz, freebsd-15.1-src.txz) pobiera na Proxmoxie `xnu-deps/build/ath11k/willow-fetch.sh`;
+wynik jest w `willow-fetch.rc` obok (0 = suma się zgadza).
+
 Szczegóły w `docs/willow-driver-research.md`.
 - Wi-Fi WCN3990 (ath10k snoc, firmware w modemie):
   - **16.12: FIRMWARE GOTOWE** (`FW_READY`, stoi ponad 60 s); szczegóły niżej. Brakuje sterownika
