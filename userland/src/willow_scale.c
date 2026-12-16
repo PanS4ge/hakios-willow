@@ -27,6 +27,15 @@
  * global preferences of the user SpringBoard runs as (UIKit's override, UIStatusBarVisualProvider-
  * ClassName). At 750 pixels wide UIKit has no layout of its own and draws its red fallback bar.
  *
+ * The same cache says whether there is a camera, and it is of a time when there was none: SpringBoard
+ * then keeps Camera.app off the home screen (its SBAppTags: still-camera). With willow's camera driver
+ * in the kernel (and not "willow_cam=0"), still-camera and rear-facing-camera, bytes 496 and 3616 of
+ * CacheData, are put right; their places are from libMobileGestalt's table (each entry's 16 bits at
+ * 0x9a, times 8: the two above are found the same way).
+ * And once only, so that what is chosen later stays: the Camera app's own settings, to what this phone
+ * can do. JPEG ("Most Compatible"), as HEIC is encoded by the processor and takes 6 seconds; Live
+ * Photo off, as its film cannot be made, and kept off from one launch to the next.
+ *
  * init runs this from etc/rc after /var is back and before launchd (so before cfprefsd too, which
  * would otherwise keep the old preferences in memory). Anything unexpected (another iOS build,
  * another value at one of those places) and that place is left alone, said.
@@ -45,6 +54,10 @@
 #define BUILD           "20F66"
 #define PITCH_AT        3024            /* main-screen-pitch in CacheData, iOS 16.5 (20F66) */
 #define SCALE_AT        3032            /* main-screen-scale */
+#define STILL_CAMERA_AT 496             /* still-camera */
+#define REAR_CAMERA_AT  3616            /* rear-facing-camera */
+#define CAMERA_PREFS    "/private/var/mobile/Library/Preferences/com.apple.camera.plist"
+#define CAMERA_DONE     "WillowPhotoDefaults"   /* ours, in there: the settings were made */
 #define ARTWORK_TRAITS  "oPeik/9e8lQWMszEjbPzng"        /* MGCopyAnswer's name for ArtworkTraits */
 #define CANVAS_SIZES    "ybGkijAwLTwevankfVzsDQ"        /* ... for MainScreenCanvasSizes */
 #define SCREEN_INFO     "oBbtJ8x+s1q0OkaiocPuog"        /* the main screen's description */
@@ -72,6 +85,25 @@ boot_scale(void)
 		}
 	}
 	return 3;
+}
+
+/* Is the phone's camera the kernel's this boot? (its sysctl is there, and no "willow_cam=0") */
+static int
+has_camera(void)
+{
+	char args[1024];
+	size_t size = sizeof(args) - 1;
+	int source;
+	size_t length = sizeof(source);
+
+	if (sysctlbyname("kern.redwood.willow_cam_source", &source, &length, NULL, 0) != 0) {
+		return 0;
+	}
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return 1;
+	}
+	args[size] = 0;
+	return strstr(args, "willow_cam=0") == NULL;
 }
 
 static CFMutableDictionaryRef
@@ -196,6 +228,16 @@ fix_gestalt(int scale)
 		} else {
 			printf("willow_scale: CacheData has %g and %u where scale and pitch were: left alone\n", (double)f, u);
 		}
+		uint32_t camera = (uint32_t)has_camera(), still, rear;
+
+		memcpy(&still, block + STILL_CAMERA_AT, 4);
+		memcpy(&rear, block + REAR_CAMERA_AT, 4);
+		if (still <= 1 && rear <= 1) {
+			set_bytes(block + STILL_CAMERA_AT, &camera, 4, camera ? "still-camera: yes" : "still-camera: no");
+			set_bytes(block + REAR_CAMERA_AT, &camera, 4, camera ? "rear-facing-camera: yes" : "rear-facing-camera: no");
+		} else {
+			printf("willow_scale: CacheData has %u and %u where the cameras were: left alone\n", still, rear);
+		}
 	}
 
 	extra = CFDictionaryGetValue(cache, CFSTR("CacheExtra"));
@@ -251,6 +293,61 @@ fix_gestalt(int scale)
 	return 0;
 }
 
+static void
+set_number(CFMutableDictionaryRef dict, CFStringRef key, int value)
+{
+	CFNumberRef number = CFNumberCreate(NULL, kCFNumberIntType, &value);
+
+	CFDictionarySetValue(dict, key, number);
+	CFRelease(number);
+}
+
+static int
+fix_camera_settings(void)
+{
+	struct stat st;
+	CFMutableDictionaryRef prefs;
+	int ret = 0;
+
+	if (!has_camera()) {
+		return 0;
+	}
+	if (stat(CAMERA_PREFS, &st) == 0) {
+		prefs = read_plist(CAMERA_PREFS, &st);
+	} else {
+		st.st_uid = st.st_gid = 501;            /* mobile, as whom the Camera runs */
+		st.st_mode = 0600;
+		prefs = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	if (prefs == NULL) {
+		printf("willow_scale: %s cannot be read: left alone\n", CAMERA_PREFS);
+		return 1;
+	}
+	if (CFDictionaryContainsKey(prefs, CFSTR(CAMERA_DONE))) {
+		printf("willow_scale: the Camera's settings were made before\n");
+	} else if (dry_run) {
+		printf("willow_scale: would set the Camera to JPEG and Live Photo off\n");
+	} else {
+		/* (1: Most Compatible; the "upgrade" would put it back to High Efficiency, once) */
+		set_number(prefs, CFSTR("CAMUserPreferenceCaptureEncodingBehavior"), 1);
+		CFDictionarySetValue(prefs, CFSTR("CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade"), kCFBooleanTrue);
+		/* (0: off; the other two would put it back on, or to automatic) */
+		set_number(prefs, CFSTR("CAMUserPreferenceDesiredIrisMode"), 0);
+		CFDictionarySetValue(prefs, CFSTR("CAMUserPreferenceForcedLivePhotoOnTenTwo"), kCFBooleanTrue);
+		CFDictionarySetValue(prefs, CFSTR("CAMUserPreferenceDidPerformAutoLivePhotoUpgrade"), kCFBooleanTrue);
+		CFDictionarySetValue(prefs, CFSTR("CAMUserPreferencePreserveLivePhoto"), kCFBooleanTrue);
+		set_number(prefs, CFSTR(CAMERA_DONE), 1);
+		if (write_plist(CAMERA_PREFS, prefs, &st) != 0) {
+			printf("willow_scale: could not write %s\n", CAMERA_PREFS);
+			ret = 1;
+		} else {
+			printf("willow_scale: the Camera now makes JPEG, with Live Photo off\n");
+		}
+	}
+	CFRelease(prefs);
+	return ret;
+}
+
 static int
 fix_status_bar(void)
 {
@@ -288,5 +385,6 @@ main(int argc, char **argv)
 	dry_run = argc > 1 && strcmp(argv[1], "--dry-run") == 0;
 	failed |= fix_gestalt(scale);
 	failed |= fix_status_bar();
+	failed |= fix_camera_settings();
 	return failed;
 }
