@@ -122,6 +122,95 @@ menu_paint_status(int seconds_left, int fraction)
 	}
 }
 
+/*
+ * willow: the battery as the PMIC measures it, above the emblem: the charge, and what is really going
+ * on -- a cable in the socket is not yet charging (a computer's port may give less than the phone
+ * takes), so the direction of the battery's own current decides, not the cable.
+ */
+#define MENU_BATTERY_Y      150             /* the first line's baseline */
+#define MENU_GREEN          0xFF30D158u
+#define MENU_ORANGE         0xFFFF9F0Au
+#define MENU_RED            0xFFFF453Au
+
+struct menu_battery {
+	int there;                              /* 0: the gauge could not be read, nothing is drawn */
+	int percent, millivolts;
+	int out_ma;                             /* the battery's current: positive out of it, negative into it */
+	int plugged, input_ma;                  /* the cable, and what the socket gives at most (0: not known) */
+};
+
+struct menu_line {
+	char text[128];
+	int length;
+};
+
+static void
+menu_add(struct menu_line *l, const char *s)
+{
+	while (*s != 0 && l->length < (int)sizeof(l->text) - 1) {
+		l->text[l->length++] = *s++;
+	}
+	l->text[l->length] = 0;
+}
+
+static void
+menu_add_number(struct menu_line *l, int value)
+{
+	char digits[12];
+	int n = sizeof(digits) - 1;
+
+	digits[n] = 0;
+	value = value < 0 ? -value : value;
+	do {
+		digits[--n] = (char)('0' + value % 10);
+		value /= 10;
+	} while (value != 0 && n > 0);
+	menu_add(l, digits + n);
+}
+
+static void
+menu_paint_battery(const struct menu_battery *b)
+{
+	struct menu_line head = { { 0 }, 0 }, rest = { { 0 }, 0 };
+	int charging = b->out_ma < -20, draining = b->out_ma > 20;
+	int bw = 64, bh = 32, gap = 22, x, y = MENU_BATTERY_Y - 28, fill;
+	uint32_t color;
+
+	ui_fill(0, MENU_BATTERY_Y - 50, (int)SCREEN.width, 130, MENU_BG);
+	if (!b->there) {
+		return;
+	}
+	color = b->percent < 15 ? MENU_RED : charging ? MENU_GREEN : b->plugged && draining ? MENU_ORANGE : MENU_TEXT;
+	menu_add_number(&head, b->percent);
+	menu_add(&head, "%  ·  ");
+	menu_add(&head, charging ? TR("charging", "ładuje się") :
+	    b->plugged && draining ? TR("plugged in, yet running down", "podpięty, ale się rozładowuje") :
+	    !b->plugged ? TR("on battery", "na baterii") : b->percent >= 98 ? TR("charged", "naładowany") : TR("plugged in", "podpięty"));
+
+	menu_add_number(&rest, (b->millivolts + 5) / 1000);
+	menu_add(&rest, TR(".", ","));
+	menu_add_number(&rest, (b->millivolts + 5) % 1000 / 100);
+	menu_add_number(&rest, (b->millivolts + 5) % 100 / 10);
+	menu_add(&rest, " V  ·  ");
+	menu_add(&rest, charging ? TR("into the battery ", "do baterii ") : TR("out of the battery ", "z baterii "));
+	menu_add_number(&rest, b->out_ma);
+	menu_add(&rest, " mA");
+	if (b->plugged && b->input_ma > 0) {
+		menu_add(&rest, TR("  ·  the socket gives ", "  ·  gniazdo daje "));
+		menu_add_number(&rest, b->input_ma);
+		menu_add(&rest, " mA");
+	}
+
+	x = ((int)SCREEN.width - (bw + 8 + gap + ui_text_width(&UI_FONT_TEXT, head.text))) / 2;
+	ui_round_rect(x, y, bw, bh, 9, MENU_TEXT_2, MENU_BG);
+	ui_round_rect(x + 3, y + 3, bw - 6, bh - 6, 6, MENU_BG, MENU_TEXT_2);
+	ui_fill(x + bw + 3, y + 10, 5, bh - 20, MENU_TEXT_2);
+	fill = (bw - 12) * (b->percent > 100 ? 100 : b->percent < 0 ? 0 : b->percent) / 100;
+	ui_fill(x + 6, y + 6, fill < 3 ? 3 : fill, bh - 12, color);
+	ui_text(x + bw + 8 + gap, MENU_BATTERY_Y, head.text, &UI_FONT_TEXT, color, MENU_BG);
+	ui_text_centered(MENU_BATTERY_Y + 52, rest.text, &UI_FONT_SMALL, MENU_TEXT_2, MENU_BG);
+}
+
 static void
 menu_paint_all(int selected)
 {

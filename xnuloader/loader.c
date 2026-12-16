@@ -368,17 +368,9 @@ static void hc_print_state(const char *when);
 static void hc_take_back(const char *when);
 
 static void
-write_logs(const char *klog, uint64_t klog_len)
+write_logs_only(const char *klog, uint64_t klog_len)
 {
 	efi_block_io *bio = find_log_partition();
-
-	if (klog != NULL && klog_len > 0) {
-		print("\n== KERNEL LOG (%d bytes) ==\n", klog_len);
-		for (uint64_t i = 0; i < klog_len; i++) {
-			put_char(klog[i]);
-		}
-		print("\n== END OF KERNEL LOG ==\n");
-	}
 
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
@@ -418,10 +410,31 @@ write_logs(const char *klog, uint64_t klog_len)
 	compose_logs(klog, klog_len);
 }
 
+/*
+ * The partition first, then the panel, and there only the end: a whole kernel log (1 MB) takes many
+ * minutes to scroll by, and on 2026-12-16 a phone switched off meanwhile took its panic with it.
+ */
+static void
+write_logs(const char *klog, uint64_t klog_len)
+{
+	const uint64_t tail = 3000;
+
+	write_logs_only(klog, klog_len);
+	if (klog != NULL && klog_len > 0) {
+		uint64_t from = klog_len > tail ? klog_len - tail : 0;
+
+		print("\n== KERNEL LOG (%d bytes, all of it in logdump; its end:) ==\n", klog_len);
+		for (uint64_t i = from; i < klog_len; i++) {
+			put_char(klog[i]);
+		}
+		print("\n== END OF KERNEL LOG ==\n");
+	}
+}
+
 static void
 flush_log(void)
 {
-	write_logs(NULL, 0);
+	write_logs_only(NULL, 0);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -2863,7 +2876,7 @@ qg_poll(struct qg_reading *r)
 	static int said, start_soc = -2, subtype = -1;
 	static uint32_t polls;
 	static int64_t used_uas;                /* uA x seconds out of the battery since start_soc */
-	static uint64_t last_tick;
+	static uint64_t last_tick, last_nudge;
 	uint8_t v0, v1, i0, i1, b = 0;
 	int64_t vbat_uv, ibat_ua;
 	uint64_t now = READ_SYSREG(CNTVCT_EL0);
@@ -2885,12 +2898,23 @@ qg_poll(struct qg_reading *r)
 	ibat_ua = (int64_t)(int16_t)((uint16_t)i1 << 8 | i0) * (subtype == 4 ? 305176 : 152588) / 1000;
 	if (start_soc == -2) {
 		uint8_t valid = 0, soc = 0xff;
+		int by_voltage = soc_from_ocv((int32_t)(vbat_uv / 1000 + ibat_ua / 1000 * QG_CELL_MOHM / 1000)), apart;
 
 		start_soc = spmi_read8(QG_SDAM_PPID, QG_SDAM_VALID, &valid) && spmi_read8(QG_SDAM_PPID, QG_SDAM_SOC, &soc) &&
-		    valid != 0 && soc <= 100 ? soc : soc_from_ocv((int32_t)(vbat_uv / 1000 + ibat_ua / 1000 * QG_CELL_MOHM / 1000));
+		    valid != 0 && soc <= 100 ? soc : by_voltage;
+		/*
+		 * Linux's number can be far off: on 2026-12-16 OrangeFox, after hours on a charger, had 58% at
+		 * 3766 mV, and after its next start 27% -- what the voltage says. So with the two more than 15
+		 * apart the voltage has it, as long as the current is small enough for it to be believed.
+		 */
+		apart = start_soc > by_voltage ? start_soc - by_voltage : by_voltage - start_soc;
+		if (apart > 15 && ibat_ua > -1000000 && ibat_ua < 1000000) {
+			start_soc = by_voltage;
+		}
 		print("battery: the PMIC's fuel gauge (subtype %d): %d mV, %d mA out; Linux's last state of charge: "
-		    "valid %x, %d%%\n", (uint64_t)(int64_t)subtype, (uint64_t)(vbat_uv / 1000), (uint64_t)(ibat_ua / 1000),
-		    (uint64_t)valid, (uint64_t)soc);
+		    "valid %x, %d%%; the voltage says %d%%: starting from %d%%\n", (uint64_t)(int64_t)subtype,
+		    (uint64_t)(vbat_uv / 1000), (uint64_t)(ibat_ua / 1000), (uint64_t)valid, (uint64_t)soc, (uint64_t)by_voltage,
+		    (uint64_t)start_soc);
 	} else if (last_tick != 0) {
 		used_uas += ibat_ua * (int64_t)(now - last_tick) / (int64_t)READ_SYSREG(CNTFRQ_EL0);
 	}
@@ -2918,7 +2942,11 @@ qg_poll(struct qg_reading *r)
 		int64_t by_voltage = (int64_t)soc_from_ocv((int32_t)ocv_mv) * full;
 		int64_t weight = by_voltage < 15 * full || counted < 15 * full ? 48 : 240;
 
-		used_uas += (counted - by_voltage) / weight;            /* the count, nudged */
+		/* (the weights are for a poll every 5 s: the menu and the charging screen ask more often) */
+		if (last_nudge == 0 || now - last_nudge >= 5 * READ_SYSREG(CNTFRQ_EL0)) {
+			last_nudge = now;
+			used_uas += (counted - by_voltage) / weight;    /* the count, nudged */
+		}
 		counted = (int64_t)start_soc * full - used_uas;
 		r->soc_percent = (int32_t)(counted < 0 ? 0 : counted > 100 * full ? 100 : (counted + full / 2) / full);
 	}

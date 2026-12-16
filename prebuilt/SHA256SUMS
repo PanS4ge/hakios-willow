@@ -1,7 +1,7 @@
-Built 2026-12-11 from this tree (willow: kernel with the CPU governor of 11.12, loader of run 1019; the willow UEFI and BootShim as flashed).
+Built 2026-12-16 from this tree (willow: kernel with the Wi-Fi firmware conversation, loader with the battery line in its menu; the willow UEFI and BootShim as flashed).
 
-da59b8e13354c2c76381b305b7fb2eac7f8275eb7589417990c34055e580dac9  prebuilt/mach.development.bcm2837
-43f9c53938c4ed103ff1633666da7b01712ee5c46307ff18af4377ddffbf168c  prebuilt/loader.efi
+9dc003edbd28c4a2dbb447521d9ca48a4abab1b4d73260dc01a59f719bee5e5c  prebuilt/mach.development.bcm2837
+630b765d5fd88e60b1d5e1e78c70b6ec124b8b9844d6859250df7409805b7021  prebuilt/loader.efi
 c25b95de00e4b2dffa5e1ede1810ff80e29b61f6cc39dc1ae2286620902acd20  prebuilt/uefi/BootShim.bin
 d1c0c4a33fb10cda3e034b09e082fdd8fd68465405c883143f21286972ac21ec  prebuilt/uefi/SILICIUM_UEFI.fd
 55037fd1a6d6cd861add76c2083d5d4321373bf714acae3f6a40deb004c27d47  prebuilt/uefi/mkbootimg.py

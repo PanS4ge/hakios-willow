@@ -37,6 +37,11 @@ draw(uint32_t *buf, int which, int selected)
 	SCREEN.stride = %d * 4;
 	if (which == 0 || which == 1) {
 		menu_paint_all(selected);
+		{
+			struct menu_battery b = { 1, which == 0 ? 27 : 64, which == 0 ? 3766 : 3998, which == 0 ? 216 : -860, 1,
+				                      which == 0 ? 250 : 1500 };
+			menu_paint_battery(&b);
+		}
 		menu_paint_status(which == 0 ? 3 : -1, which == 0 ? 330 : 0);
 	} else if (which == 2) {
 		menu_paint_message(TR("Restarting to OrangeFox…", "Restart do OrangeFox…"));

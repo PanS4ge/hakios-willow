@@ -24,10 +24,10 @@ Kod Linuksa jest na GPL, więc piszemy własny kod według opisu rejestrów, bez
 | gniazdo | CSIPHY | CCI | MCLK (GPIO, zegar) | reset | zasilanie (dt) |
 |---|---|---|---|---|---|
 | 0 | 0 | M0 | GPIO 34, MCLK0 | GPIO 48 | VIO = PM6125 L12 1,8 V; VANA 2,8 V przez GPIO 41; VDIG 1,104 V przez GPIO 119; VAF 2,8 V przez GPIO 86 |
-| 1 | 1 | M0 | GPIO 36, MCLK1 | GPIO 46 | VIO L12; VANA = `cam_avdd_fixed_regulator` (GPIO 131); custom GPIO 100, 101 |
-| 2 | 2 | M1 | GPIO 36 (etykieta MCLK2) | GPIO 42 | VIO L12; VANA GPIO 131; VDIG przez GPIO 49; custom 100, 101 |
+| 1 | 1 | M0 | GPIO 36, MCLK2 (zegary 0x50/0x51 w dt; pin wspólny z gniazdem 2) | GPIO 46 | VIO L12; VANA = `cam_avdd_fixed_regulator` (GPIO 131); custom GPIO 100, 101 |
+| 2 | 2 | M1 | GPIO 36, MCLK2 | GPIO 42 | VIO L12; VANA GPIO 131; VDIG przez GPIO 49; custom 100, 101 |
 | 3 | 2 | M1 | GPIO 35, MCLK1 | GPIO 45 | VIO L12; VANA GPIO 131; VDIG przez GPIO 49; custom 123 |
-| 4 | 1 | M1 | GPIO 44 (MCLK4) | GPIO 47 | VIO L12; VANA GPIO 131; VDIG PM8008 L1; VAF przez GPIO 86 |
+| 4 | 1 | M1 | GPIO 44, MCLK3 (etykieta w dt: MCLK4) | GPIO 47 | VIO L12; VANA GPIO 131; VDIG PM8008 L1; VAF przez GPIO 86 |
 
 - Wszystkie gniazda mają w dt mount-angle 90 i pozycję 0. Która kamera jest przednia, ustala
   userspace Xiaomi (`libmmcamera_*`), więc trzeba to sprawdzić odczytem ID.
@@ -61,6 +61,19 @@ Wynik: GDSC camss_top = 0x00222001 (SW_COLLAPSE, wyłączony), wszystkie gałęz
 cci_ahb, camss_cci, mclk0–3, csiphy0, csid0) = 0x80000000 (CLK_OFF), RCG CCI i MCLK0/1 wyłączone
 (ROOT_OFF), konfiguracje 0x00100000. Czyli: offsety z gcc-sm6125.c pasują (wartości są typowe dla
 resetu, nie 0 i nie śmieci), a UEFI niczego w kamerach nie włączył. Krok 1 zaczyna od zera.
+
+## Krok 1: skan gniazd  ← WYWRACA TELEFON (16.12), odłożony
+
+`xnu/files/bsd/dev/willow_camera.c`, `sysctl -w kern.redwood.willow_cam_probe=N` (1 wszystkie gniazda,
+10–14 jedno, 2 sam odczyt). Dwie próby, obie przy działającym modemie (`mss_step`), obie skończyły się
+paniką od razu po poleceniu: run 1025 (stary tryb 2: piny czytane we wszystkich trzech kaflach) i run 1026
+(nowy tryb 2: tylko odczyt, każdy pin we własnym kaflu). Samo czytanie wystarcza, więc to nie zasilanie
+ani zegary. Treść paniki przepadła: loader przewijał cały log na ekranie, zanim go zapisał (poprawione,
+teraz najpierw zapis). **Przyczyna nieznana.** Następna próba: bez `mss_step`, z nowym loaderem, po jednym pinie.
+
+Kafle wszystkich 133 pinów (tabela wyjęta z jądra Linuksa w OrangeFox; nasza się zgadzała):
+west 0–9, 14–17, 22–33, 87–93; south 34–37, 44–86, 94–103, 117–120, 129–132; east 10–13, 18–21, 38–43,
+104–116, 121–128.
 
 ## Krok 1: przepis
 

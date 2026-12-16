@@ -250,8 +250,8 @@ Pierwotne notatki:
 
 Szczegóły w `docs/willow-driver-research.md`.
 - Wi-Fi WCN3990 (ath10k snoc, firmware w modemie):
-  - modem startuje; usługa `wlan_pd` pada 1,6 ms po starcie;
-  - najpierw testy H1, H2, H3 z raportu;
+  - **16.12: FIRMWARE GOTOWE** (`FW_READY`, stoi ponad 60 s); szczegóły niżej. Brakuje sterownika
+    (ath10k: pierścienie CE, HTC, WMI), czyli etapów W3–W7 z raportu;
   - referencja: ginkgo-mainline-linux;
   - szacunek: 7–12 sesji;
 - Bluetooth: WCN3990 po UART 0x4c90000; strona iOS jest niepewna (iOS oczekuje Broadcoma).
@@ -291,6 +291,22 @@ Research 11.12 (Haiku + sprawdzone przeze mnie w źródle):
     oknem iOS (od 0xa2000000) → iOS go nie nadpisuje;
   - dalej: porównać z logiem Androida/OrangeFox (dmesg icnss + `/sys/kernel/debug/icnss/stats`) –
     czego HLOS dostarcza PRZED UP (np. SMP2P do wlan, zegar RF/XO, SMMU SID 0x80 z `iommus`);
+- **ROZWIĄZANIE 16.12 (runy 1025 i 1026):**
+  - przyczyna: elementy SMP2P były zamienione. Nasz do modemu to 428 (427 + numer procesora), modemu do
+    nas 435 (`qcom,smem = <435 428>`: pierwszy jest PRZYCHODZĄCY). Zajmowaliśmy element modemu, więc
+    SMP2P nigdy nie działało;
+  - dowód w samym firmware (`wlanmdsp.mbn`, deasemblacja): `platform_main_task` woła `smp2p_user_init`
+    i `smp2p_create(…, 0 = APPS, "wlan")`, a gdy któraś zwróci błąd, skacze do asercji z linii 230;
+  - po poprawce (mss_step=11): modem zgłasza „ready”, pojawia się wpis `wlan`, WLFW 0x45 jest na QRTR;
+  - mss_step=12 (`willow_wlan.c`) prowadzi rozmowę w kolejności Androida (odczytanej z `cnss-daemon`
+    i icnss tego telefonu): IND_REGISTER → MSA_INFO → MP_ASSIGN → MSA_READY → CAP → BDF → CAL_REPORT.
+    Wszystko przyjęte; `FW_READY` 2,9 s po CAL_REPORT; po 60 s firmware nadal jest;
+  - chip 0x120, rodzina 0x4007, SoC 0x40670000, firmware 0x30218290 (2021-06-03), board_id niepodane (= 0xff);
+  - BDF: dla 0xff `cnss-daemon` patrzy na `androidboot.hwversion`: 1.*/2.* → `bdf_c3j.bin`, 18.*/19.* →
+    `bdf_c3x.bin`, inne → `bdwlan.bin`. Ten telefon to 18.39.0, czyli `bdf_c3x.bin`;
+  - HOST_CAP nie był potrzebny (Android go nie wysyła; `wlan_hostcap=1` go dodaje). Żądania plików
+    kalibracji (0x28) nie przyszły;
+  - modem z `mss_step` bierze prąd i nie jest jeszcze usypiany, dlatego nie ma go w zwykłej linii poleceń;
 - nie znaleziono nigdzie opisu asercji platform_main_task:230 ani sterownika WCN3990 spoza Linuksa
   (Windows/BSD) do wzięcia; bugzilla.kernel.org #217748 (sm6115 WCN3990) otwarty.
 - Bluetooth: firmware qca/crbtfw21.tlv + qca/crnv21.bin (linux-firmware), inicjalizacja jak hci_qca;

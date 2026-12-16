@@ -27,12 +27,12 @@ fork of. You do not need them.
 | Brightness, screen off | ✅ | KTD3137 backlight; the Control Center slider works |
 | Touchscreen, buttons | ✅ | Novatek NT36xxx; power, volume |
 | GPU | ✅ | Adreno 610 at 950 MHz; the UI is drawn with OpenGL ES (Mesa freedreno) |
-| Battery level, charging | ✅ | from the PMIC; the loader shows a charging screen |
+| Battery level, charging | ✅ | from the PMIC; the boot menu shows the charge and the real current, the loader has a charging screen |
 | Clock | ✅ | the PMIC's RTC |
 | Vibration | ✅ | PMI632 vibrator, driven by iOS's haptics |
 | USB networking | ✅ | CDC-NCM to a PC: a console (`tools/willow.py`) and internet through Windows' Internet Connection Sharing |
 | Sileo, TrollStore | ✅ | rootless Procursus under `/var/jb` |
-| Wi-Fi | ❌ | the modem starts; its Wi-Fi firmware stops 1 ms after it comes up ([below](#wi-fi-where-it-stands)) |
+| Wi-Fi | ❌ | the modem and its Wi-Fi firmware run and say "ready"; the driver that scans and connects is not there yet ([below](#wi-fi-where-it-stands)) |
 | Bluetooth | ❌ | |
 | SIM, calls, mobile data | ❌ | the modem runs, nothing on our side talks to it |
 | Sound | ❌ | iOS has its audio output; the speaker amplifier (MAX98927) answers; nothing plays yet |
@@ -158,14 +158,16 @@ bash tools/willow-cycle.sh --loader
 
 ## Wi-Fi: where it stands
 
-`bsd/dev/redwood_mss.c` starts the modem and answers it (boot argument `mss_step=11`): QRTR, the service
-locator, RMTFS, TFTP and the service registry. The modem then reads the Wi-Fi firmware
-(`wlanmdsp.mbn`) and starts the Wi-Fi domain. **1.1 ms after that domain comes up, it stops**:
-`Asserted in platform_main.c:platform_main_task:230`. In the 1.16 s between loading and starting it
-asks nothing of us. So it fails in its own start-up, not on one of our answers. Ruled out so far: the
-WCN3990's supplies, TFTP, the service registry, the RMTFS buffer's permissions, and the MSA memory
-(iOS does not use that memory). Next: compare with what Android sets up before the domain starts.
-The timeline: [docs/PLAN-willow-reszta.md](docs/PLAN-willow-reszta.md), point 7.
+`bsd/dev/redwood_mss.c` starts the modem and serves it (QRTR, the service locator, RMTFS, TFTP, the service
+registry); the modem loads the Wi-Fi firmware (`wlanmdsp.mbn`) and starts it. `bsd/dev/willow_wlan.c` then
+has the conversation Android has with it (WLFW: its memory, the board file, calibration) until the firmware
+says **ready**. Boot argument: `mss_step=12`, off by default, because nothing uses the radio yet and the
+modem costs battery.
+
+Until 2026-12-16 the firmware stopped 1 ms after its start (`platform_main.c:platform_main_task:230`). The
+cause was ours: the two shared-memory items of SMP2P were swapped, so the firmware could not make its entry
+"wlan" there. Next: the driver itself, Linux's ath10k on the layer upstream made for ath11k (`wifi/lx`).
+Details: [docs/PLAN-willow-reszta.md](docs/PLAN-willow-reszta.md), point 7.
 
 ## Building
 

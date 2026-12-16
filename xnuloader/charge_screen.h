@@ -229,7 +229,8 @@ charge_paint_text(int percent, const struct qg_reading *qg, int have)
 	text[n] = 0;
 	charge_line(CHARGE_PERCENT_Y, n > 0 ? text : NULL, &UI_FONT_TITLE, MENU_TEXT);
 	charge_line(CHARGE_STATUS_Y, !have ? TR("Charging", "Ładowanie") : qg->ibat_ma < -10 ? TR("Charging…", "Ładowanie…") :
-	    percent >= 98 ? TR("Charged", "Naładowano") : TR("Connected to power", "Podłączono do zasilania"), &UI_FONT_ROW, MENU_TEXT);
+	    percent >= 98 ? TR("Charged", "Naładowano") : qg->ibat_ma > 20 ? TR("Too little power: running down", "Za mało prądu: rozładowuje się") :
+	    TR("Connected to power", "Podłączono do zasilania"), &UI_FONT_ROW, MENU_TEXT);
 }
 
 static void
